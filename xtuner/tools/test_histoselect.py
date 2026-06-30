@@ -28,6 +28,10 @@ from PIL import Image
 import pandas as pd
 import numpy as np
 from transformers import GenerationConfig, StoppingCriteriaList
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    tqdm = None
 
 import os
 
@@ -65,6 +69,21 @@ def parse_args():
     parser.add_argument('--weak_label_root', default=None, help='Root directory for weak-label H5 files.')
     parser.add_argument('--feature_identifier', default=None, help='Feature folder suffix, e.g. _448x448_b20_t15.')
     parser.add_argument('--sample_num', type=int, default=None, help='Maximum number of patches sampled per slide.')
+    parser.add_argument('--max_samples', type=int, default=None, help='Maximum number of test samples to run.')
+    parser.add_argument(
+        '--gpu_log_interval',
+        type=int,
+        default=20,
+        help='Print CUDA memory every N evaluated samples. Set <=0 to disable.')
+    parser.add_argument(
+        '--load_config_pretrained',
+        action='store_true',
+        help='Force loading model.pretrained_pth from the config before loading --checkpoint.')
+    parser.add_argument(
+        '--skip_config_pretrained',
+        action='store_true',
+        help='Force skipping model.pretrained_pth from the config. Use only when '
+        'the local LLM directory contains complete base weights.')
 
     parser.add_argument(
     '--torch-dtype',
@@ -111,9 +130,84 @@ def register_function(cfg_dict):
         for value in cfg_dict:
             register_function(value)
 
+
+def describe_cuda(device):
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')
+    if device.type != 'cuda':
+        return f'CUDA unavailable; running on CPU. CUDA_VISIBLE_DEVICES={visible}'
+    idx = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(idx)
+    total_gb = props.total_memory / 1024**3
+    return (
+        f'Using cuda:{idx} ({props.name}, {total_gb:.1f} GB visible). '
+        f'CUDA_VISIBLE_DEVICES={visible}')
+
+
+def describe_model_device(model):
+    try:
+        param = next(model.parameters())
+    except StopIteration:
+        return 'model has no parameters'
+    return f'first_param_device={param.device}, first_param_dtype={param.dtype}'
+
+
+def log_cuda_memory(prefix):
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated() / 1024**3
+    reserved = torch.cuda.memory_reserved() / 1024**3
+    max_allocated = torch.cuda.max_memory_allocated() / 1024**3
+    print(
+        f'{prefix}: cuda_allocated={allocated:.2f}GB, '
+        f'cuda_reserved={reserved:.2f}GB, cuda_max_allocated={max_allocated:.2f}GB',
+        flush=True)
+
+
+def log_weight_probe(model):
+    suffixes = ('embed_tokens.weight', 'lm_head.weight')
+    seen = set()
+    for name, param in model.named_parameters():
+        if not any(name.endswith(suffix) for suffix in suffixes):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        sample = param.detach().flatten()[:1024].float()
+        print(
+            f'[HistoSelect test] weight probe {name}: '
+            f'device={param.device}, dtype={param.dtype}, '
+            f'mean={sample.mean().item():.6f}, '
+            f'std={sample.std(unbiased=False).item():.6f}, '
+            f'finite={bool(torch.isfinite(sample).all().item())}',
+            flush=True)
+
+
+def has_local_hf_weights(model_path):
+    if not model_path or not osp.isdir(model_path):
+        return False
+    names = set(os.listdir(model_path))
+    if 'model.safetensors.index.json' in names or 'pytorch_model.bin.index.json' in names:
+        return True
+    return any(
+        name.endswith('.safetensors') or name.startswith('pytorch_model')
+        for name in names)
+
+
+def model_cfg_get(cfg, key, default=None):
+    if cfg.get('model', None) is None:
+        return default
+    return cfg.model.get(key, default)
+
 def main():
-    torch.cuda.set_device(0)
     args = parse_args()
+    if torch.cuda.is_available():
+        local_rank = int(os.environ.get('LOCAL_RANK', args.local_rank))
+        torch.cuda.set_device(local_rank)
+        device = torch.device('cuda', local_rank)
+    else:
+        device = torch.device('cpu')
+    print(f'[HistoSelect test] {describe_cuda(device)}', flush=True)
 
     if not osp.isfile(args.config):
         try:
@@ -124,12 +218,45 @@ def main():
     cfg.launcher = args.launcher
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
+    llm_cfg = cfg.model.get('llm', {}) if cfg.get('model', None) is not None else {}
+    llm_path = cfg.get(
+        'llm_name_or_path',
+        llm_cfg.get('pretrained_model_name_or_path',
+                    cfg.get('HISTOSELECT_LLM_PATH', None)))
+    init_from_config = bool(llm_cfg.get('init_from_config', False))
+    config_pretrained = model_cfg_get(cfg, 'pretrained_pth')
+    should_skip_config_pretrained = False
+    if args.skip_config_pretrained:
+        should_skip_config_pretrained = True
+    elif args.load_config_pretrained:
+        should_skip_config_pretrained = False
+    elif config_pretrained is not None:
+        should_skip_config_pretrained = (not init_from_config) or has_local_hf_weights(llm_path)
+
+    if should_skip_config_pretrained:
+        if cfg.get('pretrained_pth', None) is not None:
+            cfg.pretrained_pth = None
+        if cfg.get('model', None) is not None and cfg.model.get(
+                'pretrained_pth', None) is not None:
+            cfg.model.pretrained_pth = None
+        print('[HistoSelect test] skip config pretrained_pth; base LLM is expected from local HF weights or checkpoint.', flush=True)
+    elif config_pretrained is not None:
+        print(
+            '[HistoSelect test] keep config pretrained_pth because local HF '
+            'base weights are not complete; this restores frozen LLM weights '
+            'before loading the trained selector checkpoint.',
+            flush=True)
     register_function(cfg._cfg_dict)
     if args.work_dir is not None:
         cfg.work_dir = args.work_dir
     elif cfg.get('work_dir', None) is None:
-        cfg.work_dir = osp.join('./work_dirs',
-                                osp.splitext(osp.basename(args.config))[0])
+        data_root = os.getenv('WSILLM_DATA_ROOT', '/data/yuhaowang/WSILLM')
+        output_root = os.getenv('HISTOSELECT_OUTPUT_ROOT',
+                                osp.join(data_root, 'HistoSelect'))
+        cfg.work_dir = osp.join(output_root, 'outputs', 'eval', 'work_dir')
+    cfg.work_dir = osp.abspath(cfg.work_dir)
+    os.makedirs(cfg.work_dir, exist_ok=True)
+    print(f'[HistoSelect test] work_dir={cfg.work_dir}', flush=True)
     if 'runner_type' not in cfg:
         runner = Runner.from_cfg(cfg)
     else:
@@ -144,38 +271,58 @@ def main():
     if feature_identifier is None:
         feature_identifier = dataset_cfg.get('identifier', '_448x448_b20_t15')
     sample_num = args.sample_num or dataset_cfg.get('sample_num', 10000)
-        
-    runner.model.to(TORCH_DTYPE_MAP[args.torch_dtype])
+    target_dtype = TORCH_DTYPE_MAP[args.torch_dtype]
+    runner.model.to(device=device, dtype=target_dtype)
+    print(
+        f'[HistoSelect test] model moved before checkpoint load: '
+        f'{describe_model_device(runner.model)}',
+        flush=True)
+    if args.checkpoint is None:
+        raise ValueError('--checkpoint is required for HistoSelect testing.')
     model_kwargs = {
         'trust_remote_code': True,
-        'torch_dtype': TORCH_DTYPE_MAP[args.torch_dtype]
+        'torch_dtype': target_dtype
     }
     state_dict = guess_load_checkpoint(args.checkpoint)
-    runner.model.load_state_dict(state_dict, strict=False)
+    load_info = runner.model.load_state_dict(state_dict, strict=False)
+    missing_keys = getattr(load_info, 'missing_keys', [])
+    unexpected_keys = getattr(load_info, 'unexpected_keys', [])
+    print(
+        f'[HistoSelect test] checkpoint loaded with '
+        f'{len(missing_keys)} missing keys and {len(unexpected_keys)} unexpected keys.',
+        flush=True)
+    del state_dict
     runner.model.eval()
-    runner.model.to(model_kwargs['torch_dtype'])
+    runner.model.to(device=device, dtype=model_kwargs['torch_dtype'])
+    print(
+        f'[HistoSelect test] model ready for inference: '
+        f'{describe_model_device(runner.model)}',
+        flush=True)
+    log_weight_probe(runner.model)
+    log_cuda_memory('[HistoSelect test] after model load')
     runner.logger.info(f'Load checkpoint from {args.checkpoint}')
 
-    llm_name_or_path = 'Qwen/Qwen2.5-7B-Instruct'
+    llm_name_or_path = cfg.get(
+        'llm_name_or_path',
+        cfg.get('HISTOSELECT_LLM_PATH', 'Qwen/Qwen2.5-7B-Instruct'))
     tokenizer = AutoTokenizer.from_pretrained(
                 llm_name_or_path,
                 trust_remote_code=True,
+                local_files_only=osp.exists(llm_name_or_path)
+                or cfg.get('HISTOSELECT_LLM_PATH', None) is not None,
                 encode_special_tokens=True)
 
     # Access the underlying model directly (user already provided this)
     llm = runner.model.llm
     LongNet_encoder = runner.model.LongNet_encoder
     projector = runner.model.projector
-    group_selector = runner.model.group_selector
-    patch_selector = runner.model.patch_selector
     question_prior_proj = runner.model.question_prior_proj
-    
-    IDX_TO_CLASS_MAP = {
-        0: "malignant tissue", 1: "benign tissue", 2: "stroma", 3: "lymphocytes",
-        4: "necrosis", 5: "adipose tissue", 6: "tissue artifact", 7: "blood vessel",
-        8: "extracellular mucin", 9: "nerve", 10: "hemorrhage", 11: "smooth muscle", 12: "plasma cells"
-    }
-    CLASS_TO_IDX_MAP = {v: k for k, v in IDX_TO_CLASS_MAP.items()}
+    cluster_text_fields = list(getattr(runner.model, 'cluster_text_fields', []))
+    if not cluster_text_fields:
+        cluster_text_fields = list(dataset_cfg.get('cluster_text_fields', []))
+    if not cluster_text_fields:
+        raise ValueError('cluster_text_fields is missing from model/config.')
+    class_to_idx_map = {name: idx for idx, name in enumerate(cluster_text_fields)}
     
     if args.question_embedding_path:
         question_embeddings = torch.load(args.question_embedding_path, map_location='cpu')
@@ -184,12 +331,15 @@ def main():
     
     with open(args.test_json_path, 'r') as f:
         test_data = json.load(f)
+    if args.max_samples is not None and args.max_samples > 0:
+        test_data = test_data[:args.max_samples]
     print(f"Loaded {len(test_data)} samples from {args.test_json_path}")
     
     closed_results = []
     open_results = []
 
-    for i, item in enumerate(test_data):
+    iterator = tqdm(test_data, desc='HistoSelect eval') if tqdm else test_data
+    for i, item in enumerate(iterator):
         print('*'*30)
         
         image_path = item['image']
@@ -223,28 +373,50 @@ def main():
         
         with h5py.File(weak_label_file, 'r') as h5_label_file:
             byte_labels = h5_label_file['labels'][:]
+            if 'coords' in h5_label_file:
+                coords = h5_label_file['coords'][:].astype(np.int64)
+            else:
+                coords = None
 
         string_labels = [label.decode('utf-8') for label in byte_labels]
-        weak_label_indices = [CLASS_TO_IDX_MAP[label] for label in string_labels]
+        missing_labels = sorted(set(string_labels) - set(class_to_idx_map))
+        if missing_labels:
+            raise KeyError(
+                f"{case_name} contains labels not present in "
+                f"cluster_text_fields: {missing_labels}")
+        weak_label_indices = [class_to_idx_map[label] for label in string_labels]
         weak_label_numpy = np.array(weak_label_indices, dtype=np.int64)
             
         if test_image_file.endswith('.h5'):
             with h5py.File(test_image_file, 'r') as h5_file:
                 image = h5_file['features'][:]
+                if 'coords' in h5_file:
+                    coords = h5_file['coords'][:].astype(np.int64)
         else:
             image_cpu = torch.load(test_image_file, map_location='cpu')
             image = image_cpu.numpy()
         total_rows_before_sampling = image.shape[0]
+        if coords is None:
+            coords = np.stack(
+                [np.arange(total_rows_before_sampling, dtype=np.int64),
+                 np.zeros(total_rows_before_sampling, dtype=np.int64)],
+                axis=1)
+        if image.shape[0] != weak_label_numpy.shape[0]:
+            raise ValueError(
+                f"Mismatch in counts for {case_name}: "
+                f"features={image.shape[0]}, labels={weak_label_numpy.shape[0]}")
         
         if total_rows_before_sampling >= sample_num:
             compression_rate = sample_num / total_rows_before_sampling
             indices = np.linspace(0, total_rows_before_sampling - 1, sample_num, dtype=int)
             image = image[indices]
             weak_label_numpy = weak_label_numpy[indices]
+            coords = coords[indices]
         
         image = torch.from_numpy(image.reshape(1, -1, 512)).to(TORCH_DTYPE_MAP[args.torch_dtype])
-        weak_label = torch.from_numpy(weak_label_numpy).long().unsqueeze(0).cuda()
-        image = image.cuda()
+        weak_label = torch.from_numpy(weak_label_numpy).long().unsqueeze(0).to(device)
+        coords_tensor = torch.from_numpy(coords).long().unsqueeze(0).to(device)
+        image = image.to(device)
 
         prompt_template = PROMPT_TEMPLATE.qwen_chat
         SYSTEM = ''
@@ -265,22 +437,27 @@ def main():
             input_ids.extend(cur_chunk_encode)
             if idx != len(chunk_encode) - 1:
                 input_ids.append(IMAGE_TOKEN_INDEX)
-        input_ids = torch.tensor(input_ids).cuda()
+        input_ids = torch.tensor(input_ids).to(device)
         
         with torch.no_grad():
             image = image.to(projector.dtype)
-            image = LongNet_encoder(src_tokens=None, token_embeddings=image.permute(1, 0, 2))["encoder_out"]
-            image = image.permute(1, 0, 2)
+            if getattr(runner.model, 'enable_long_net', True):
+                image = LongNet_encoder(
+                    src_tokens=None,
+                    token_embeddings=image.permute(1, 0, 2))["encoder_out"]
+                image = image.permute(1, 0, 2)
             pixel_values = projector(image)
         
         log_entry = {
             "slide_id": case_name,
             "question_id": item['id'],
+            "tumor": item.get('tumor'),
+            "broad_category": item.get('broad_category'),
+            "narrow_category": item.get('narrow_category'),
             "question": sample_input,
         }
         
-        # Use the correct variable name 'group_selector'
-        if group_selector and question_embeddings is not None:
+        if runner.model.cluster_selector is not None and question_embeddings is not None:
             q_embedding_key = item['id']
             current_q_embedding = question_embeddings.get(q_embedding_key)
                 
@@ -288,94 +465,14 @@ def main():
                 current_q_embedding = current_q_embedding.to(image.device, dtype=image.dtype)
                 
                 with torch.no_grad():
-                    B, N, D_feat = pixel_values.shape
-                    # Access num_groups directly from runner.model
-                    K = runner.model.num_groups
-                    
-                    group_prototypes_sum = torch.zeros(B, K, D_feat, device=pixel_values.device, dtype=torch.float32)
-                    group_counts = torch.zeros(B, K, device=pixel_values.device, dtype=torch.float32)
-                    group_indices_map = weak_label.unsqueeze(-1).expand(-1, -1, D_feat)
-                    group_prototypes_sum.scatter_add_(1, group_indices_map, pixel_values.float())
-                    group_counts.scatter_add_(1, weak_label, torch.ones_like(pixel_values[..., 0], dtype=torch.float32))
-                    group_prototypes = (group_prototypes_sum / (group_counts.unsqueeze(-1) + 1e-7)).to(image.dtype)
-                    
-                    group_mask = (group_counts == 0)
-                    attention_mask = torch.cat([torch.zeros(B, 1, dtype=torch.bool, device=group_mask.device), group_mask], dim=1)
-                    
-                    # This entire block is replaced with the new hierarchical logic
-                    
-                    # 1. Project question embedding first
                     projected_q_emb = question_prior_proj(current_q_embedding.unsqueeze(0).to(image.dtype))
-                    
-                    # 2. Get group selection probabilities
-                    group_selection_probs, group_logits = group_selector(
-                        group_prototypes,
-                        projected_q_emb, # Use projected_q_emb
-                        attention_mask=attention_mask
-                    )
-
-                    # 3. Calculate target_prior for logging (same as in forward)
-                    q_emb_norm = F.normalize(projected_q_emb, p=2, dim=-1).unsqueeze(1)
-                    proto_norm = F.normalize(group_prototypes, p=2, dim=-1)
-                    prior_scores = torch.bmm(q_emb_norm.float(), proto_norm.transpose(1, 2).float()).squeeze(1)
-                    
-                    # Access logit_scale, bias, and temp directly from runner.model
-                    scaled_scores = prior_scores * runner.model.logit_scale.exp()
-                    target_prior = torch.sigmoid((scaled_scores + runner.model.group_prior_bias) / runner.model.group_prior_temperature)
-                    
-                    final_selected_indices = []
-                    actual_samples_per_group = {}
-
-                    for group_idx in range(K):
-                        group_count_i = group_counts[0, group_idx]
-                        if group_count_i > 0:
-                            # Get group probability
-                            group_prob_i = group_selection_probs[0, group_idx]
-                            
-                            # Get patches for this group
-                            original_indices_in_group = torch.where(weak_label.squeeze(0) == group_idx)[0]
-                            patches_in_group = pixel_values.squeeze(0)[original_indices_in_group]
-                            
-                            # Get patch-level selection probabilities
-                            patch_selection_probs_i, _ = patch_selector(
-                                patches_in_group.to(image.dtype), 
-                                projected_q_emb.to(image.dtype)
-                            )
-                            
-                            # Determine K_i (number of patches to select from this group)
-                            K_i_float = group_prob_i.detach() * group_count_i.detach()
-                            K_i = torch.round(K_i_float).int().item()
-                            K_i = min(max(0, K_i), int(group_count_i.item()))
-                            
-                            actual_samples_per_group[group_idx] = K_i # Store for logging
-
-                            if K_i > 0:
-                                # Select top-k patches based on patch_selector scores
-                                # squeeze patch_selection_probs_i in case it has an extra dim
-                                _, selected_indices_in_group = torch.topk(patch_selection_probs_i.view(-1), k=K_i)
-                                
-                                # Map relative indices back to original indices
-                                original_indices_sampled = original_indices_in_group[selected_indices_in_group]
-                                final_selected_indices.append(original_indices_sampled)
-
-
                     original_token_count = pixel_values.shape[1]
-                    if final_selected_indices:
-                        all_selected_indices = torch.cat(final_selected_indices)
-                        pixel_values = pixel_values.squeeze(0)[all_selected_indices].unsqueeze(0)
-                    else:
-                        pixel_values = torch.zeros(B, 0, D_feat, device=pixel_values.device, dtype=pixel_values.dtype)
-                    
-                    
+                    selected_indices, selector_info = runner.model.select_patches_for_inference(
+                        pixel_values, projected_q_emb, weak_label, coords_tensor)
+                    pixel_values = pixel_values.index_select(1, selected_indices)
                     selected_token_count = pixel_values.shape[1]
                     if original_token_count > 0:
                         sampler_selection_rate = selected_token_count / original_token_count
-                    
-                    # Handle case where no patches are selected
-                    if selected_token_count == 0:
-                        print("No patches selected by the hierarchical selector. Using a zero vector.")
-                        pixel_values = torch.zeros(B, 1, D_feat, device=pixel_values.device, dtype=pixel_values.dtype)
-                        selected_token_count = 1 # Set to 1 to avoid division by zero if logic depends on it
                         
                     print(f"Selector reduced tokens from {original_token_count} to {pixel_values.shape[1]}")
                     
@@ -385,6 +482,9 @@ def main():
                         "total_after_selection": pixel_values.shape[1],
                     }
                     log_entry["sampler_selection_rate"] = sampler_selection_rate
+                    log_entry["cluster_quota"] = selector_info.get('quota', {})
+                    log_entry["selected_cluster_counts"] = selector_info.get(
+                        'selected_cluster_counts', {})
 
             else:
                 print("Could not find a corresponding Embedding.")
@@ -401,7 +501,8 @@ def main():
         for word in prompt_template.get('STOP_WORDS', []):
             stop_criteria.append(StopWordStoppingCriteria(tokenizer, word))
         
-        generate_output = llm.generate(**mm_inputs, generation_config=gen_config, streamer=None, bos_token_id=tokenizer.bos_token_id, stopping_criteria=stop_criteria)
+        with torch.inference_mode():
+            generate_output = llm.generate(**mm_inputs, generation_config=gen_config, streamer=None, bos_token_id=tokenizer.bos_token_id, stopping_criteria=stop_criteria)
         generation_output = tokenizer.decode(generate_output[0])
         if generation_output.endswith('<|im_end|>'):
             generation_output = generation_output[:-10]
@@ -414,6 +515,10 @@ def main():
             closed_results.append(log_entry)
         else:
             open_results.append(log_entry)
+
+        if (args.gpu_log_interval > 0 and device.type == 'cuda'
+                and (i == 0 or (i + 1) % args.gpu_log_interval == 0)):
+            log_cuda_memory(f'[HistoSelect test] after sample {i + 1}')
             
     all_results = closed_results + open_results
     if args.output_log_json and all_results:

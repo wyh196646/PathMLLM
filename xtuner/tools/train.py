@@ -271,9 +271,12 @@ def main():
             # update configs according to CLI args if args.work_dir is not None
             cfg.work_dir = args.work_dir
         elif cfg.get('work_dir', None) is None:
-            # use config filename as default work_dir if cfg.work_dir is None
-            cfg.work_dir = osp.join('./work_dirs',
-                                    osp.splitext(osp.basename(args.config))[0])
+            data_root = os.getenv('WSILLM_DATA_ROOT', '/data/yuhaowang/WSILLM')
+            output_root = os.getenv('HISTOSELECT_OUTPUT_ROOT',
+                                    osp.join(data_root, 'HistoSelect'))
+            cfg.work_dir = osp.join(
+                output_root, 'work_dirs',
+                osp.splitext(osp.basename(args.config))[0])
 
         if args.deepspeed:
             try:

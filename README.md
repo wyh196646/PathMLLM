@@ -1,74 +1,97 @@
-<div align="center">
-<h1> [CVPR 2026] Act Like a Pathologist: Tissue-Aware Whole Slide Image Reasoning </h1>
+# HistoSelect Cluster-RL Token Selector
 
-[Wentao Huang](https://winston52.github.io/)<sup>1</sup>, [Weimin Lyu](https://weimin17.github.io/)<sup>1</sup>, [Peiliang Lou](https://scholar.google.com/citations?user=4qSntjYAAAAJ&hl=zh-CN)<sup>2</sup>, [Qingqiao Hu](https://winstonhutiger.github.io/)<sup>1</sup>, [Xiaoling Hu](https://huxiaoling.github.io/)<sup>3</sup>, [Shahira Abousamra](https://shahiraabousamra.github.io/)<sup>4</sup>, [Wenchao Han](https://www.mayo.edu/research/faculty/han-wenchao-pd-d/bio-20576975)<sup>2</sup>, [Ruifeng Guo](https://www.mayo.edu/research/faculty/guo-ray-m-d-ph-d/bio-20491543)<sup>2</sup>, [Jiawei Zhou](https://joezhouai.com/)<sup>1</sup>, [Chao Chen](https://chaochen.github.io/)<sup>1</sup>, [Chen Wang](https://www.mayo.edu/research/faculty/wang-chen-ph-d/bio-20140227)<sup>2</sup>
+This repo is configured for your HistoSelect-style WSI selector training on:
 
-<sup>1</sup> Stony Brook University &nbsp;&nbsp; <sup>2</sup> Mayo Clinic &nbsp;&nbsp; <sup>3</sup> Harvard Medical School &nbsp;&nbsp; <sup>4</sup> Stanford University
+```text
+/home/yuhaowang/project/WSIMLLM/HistoSelect
+/data/yuhaowang/WSILLM
+/data/yuhaowang/huggingface
+```
 
-[![GitHub Project](https://img.shields.io/badge/GitHub-Project-blue?logo=github)](https://github.com/winston52/HistoSelect)
-[![arXiv](https://img.shields.io/badge/arXiv-2603.00667-b31b1b.svg)](https://arxiv.org/abs/2603.00667)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-</div>
+The implemented method uses CONCH text-aligned weak labels as cluster IDs, then trains a question-guided Cluster-RL selector. It does not use KMeans/GMM/DBSCAN.
 
-
-## Introduction
-
-We propose **HistoSelect**, a tissue-aware hierarchical patch selector for whole slide image (WSI) reasoning. Inspired by how pathologists first locate relevant tissue regions and then attend to discriminative patches inside them, HistoSelect plugs a `GroupSampler → PatchSelector` head into a LLaVA-style multimodal LLM, trained with a variational information-bottleneck objective.
-
-<div align="center">
-<img src="./figure/HistoSelect_framework.png" width="80%">
-</div>
-
-
-## 🔥 Recent Updates
-
-* **`2026/06/02`**: Updated the tissue segmentation files, training and testing code.
-* `2026/04/08`: Updated the tissue segmentation code.
-* `2026/04/01`: Added feature extraction scripts and updated documentation.
-* `2026/03/30`: The preprocessing code for tiling WSI into patches.
-* We are currently organizing the codebase. Stay tuned for further updates!
-
-
-## 🛠️ Install
-
-Clone this repository and set up the conda environment:
+## 1. Environment
 
 ```bash
-git clone https://github.com/winston52/HistoSelect.git
-cd HistoSelect
-
-conda env create -f environment.yaml
-conda activate histoselect
+cd /home/yuhaowang/project/WSIMLLM/HistoSelect
+conda activate hest
 pip install -e .
 ```
 
+Check the runtime:
 
-## Step-by-step Tutorial
+```bash
+python -c "import torch, deepspeed, mmengine; print(torch.__version__, deepspeed.__version__, mmengine.__version__)"
+```
 
-### 1. Prepare Data
+Default local paths:
 
-#### 1.1 Cut whole slide images into CLAM patches
+```bash
+export WSILLM_DATA_ROOT=/data/yuhaowang/WSILLM
+export HISTOSELECT_OUTPUT_ROOT=/data/yuhaowang/WSILLM/HistoSelect
+export HISTOSELECT_LLM_PATH=/data/yuhaowang/huggingface/Qwen2.5-7B-Instruct
+export HISTOSELECT_STAGE2_INIT=/data/yuhaowang/huggingface/stage2_pth
+```
+
+By default, training uses `HISTOSELECT_LLM_INIT_FROM_CONFIG=1`. Qwen is initialized from local `config.json` and tokenizer files, then loaded from the stage-2 checkpoint. It will not download `model-0000x-of-00004.safetensors`.
+
+If a full base Qwen model is ever needed, use the mainland mirror:
+
+```bash
+HF_ENDPOINT=https://hf-mirror.com \
+LOCAL_DIR=/data/yuhaowang/huggingface/Qwen2.5-7B-Instruct \
+bash scripts/download_qwen25_7b.sh
+```
+
+## 2. Data Layout
+
+Your processed data is expected here:
+
+```text
+/data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/feature/
+  h5_files/<slide_id>.h5
+
+/data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/HistoSelect/weak_labels/
+  h5_files/<slide_id>.h5
+```
+
+Training and test JSON files:
+
+```text
+/data/yuhaowang/WSILLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/train_merge_cleaned.json
+/data/yuhaowang/WSILLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/test_merge_cleaned.json
+/data/yuhaowang/WSILLM/HistoSelect/embeddings/train_question_embeddings.pt
+/data/yuhaowang/WSILLM/HistoSelect/embeddings/wsi-llava_test_question_embeddings.pt
+```
+
+Cluster text fields:
+
+```text
+xtuner/configs/histoselect/cluster_text_fields.json
+```
+
+## 3. Preprocessing
+
+Your data is already preprocessed, so this section is only for rebuilding.
+
+Patch WSI with CLAM:
 
 ```bash
 python ./CLAM/create_patches_fp.py \
-    --source /data/yuhaowang/WSILLM/Slidebench-TCGA \
-    --save_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM \
-    --patch_size 448 \
-    --step_size 448 \
-    --patch_level 0 \
-    --seg --patch --stitch
+  --source /data/yuhaowang/WSILLM/Slidebench-TCGA \
+  --save_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM \
+  --patch_size 448 \
+  --step_size 448 \
+  --patch_level 0 \
+  --seg --patch --stitch
 ```
 
-This produces CLAM-style `patches/<slide_id>.h5` files with `coords` and
-`coords.attrs` (`patch_size`, `patch_level`, `downsample`, etc.). HistoSelect
-now consumes these files directly instead of relying on PNG patch folders.
-
-#### 1.2 Extract CONCH patch features from CLAM patches
+Extract CONCH features:
 
 ```bash
 python fast_extract_features_fp.py \
   --data_h5_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM \
-  --data_slide_dir /data/yuhaowang/WSILLM/Slidebench-TCGA  \
+  --data_slide_dir /data/yuhaowang/WSILLM/Slidebench-TCGA \
   --feat_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/feature \
   --slide_ext .tif \
   --model_name conch_v1 \
@@ -77,124 +100,393 @@ python fast_extract_features_fp.py \
   --batch_size 2048 \
   --gpus 0,1,2,3 \
   --num_workers 96
-
-
 ```
 
-> Before running, place the CONCH model checkpoint at `/home/yuhaowang/project/WSIMLLM/HistoSelect/pytorch_model.bin` (or pass the checkpoint path explicitly).
-
-#### 1.3 Tissue segmentation
-
-Generate a tissue-class map and per-patch weak labels using a Vision-Language Model (e.g., CONCH):
+Generate CONCH text-aligned weak labels:
 
 ```bash
 python data_preprocessing/tissue_segmentation.py \
-    --clam_h5_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM \
-    --data_slide_dir /data/yuhaowang/WSILLM/Slidebench-TCGA \
-    --slide_ext .svs \
-    --csv_path /home/yuhaowang/project/WSIMLLM/HistoSelect/SlideBench-VQA-TCGA.csv \
-    --csv_slide_column Slide \
-    --output_dir /data/yuhaowang/WSIMLLM/HistoSelect/weak_labels \
-    --ckpt /home/yuhaowang/project/WSIMLLM/HistoSelect/pytorch_model.bin \
-    --gpus 2,3 \
-    --batch_size 2048 \
-    --max_batch_size 16384 \
-    --num_workers 12
+  --clam_h5_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM \
+  --data_slide_dir /data/yuhaowang/WSILLM/Slidebench-TCGA \
+  --slide_ext .tif \
+  --csv_path SlideBench-VQA-TCGA.csv \
+  --csv_slide_column Slide \
+  --output_dir /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/HistoSelect/weak_labels \
+  --ckpt /home/yuhaowang/project/WSIMLLM/HistoSelect/pytorch_model.bin \
+  --gpus 0,1,2,3 \
+  --batch_size 2048 \
+  --num_workers 16
 ```
 
-The script launches one worker per GPU, splits slides across GPUs, and saves:
-
-- weak-label H5 files under `/data/yuhaowang/WSIMLLM/HistoSelect/weak_labels/h5_files/`
-- per-patch CSV files under `/data/yuhaowang/WSIMLLM/HistoSelect/weak_labels/csv_files/`
-- tissue-map PNGs under `/data/yuhaowang/WSIMLLM/HistoSelect/weak_labels/tissue_maps/`
-
-`--auto_batch_size` searches the largest per-GPU batch size up to `--max_batch_size` to better use large-memory GPUs. The script no longer generates tissue-class bar charts; it saves a side-by-side original WSI thumbnail and predicted tissue-class visualization:
-
-<div align="center">
-<img src="./figure/TCGA-E5-A2PC-01Z-00-DX1.png" width="80%">
-</div>
-
-Pre-computed tissue segmentation results for the TCGA cohort (covering both the [SlideChat](https://github.com/uni-medical/SlideChat) and [WSI-LLaVA](https://github.com/XinhengLyu/WSI-LLaVA) datasets) are available via Google Drive:
-
-> 📥 [**Download tissue segmentation (Google Drive)**](https://drive.google.com/drive/folders/1KsyUE1sLEBGb2tYck1tb6I0jnxK4khMx?usp=sharing)
-
-#### 1.4 Pre-compute question embeddings
+Build deterministic train/test JSON and question embeddings:
 
 ```bash
-python data_preprocessing/generate_question_embeddings.py \
-    --json /home/yuhaowang/project/WSIMLLM/HistoSelect/SlideBench-VQA-TCGA.csv \
-    --out /data/yuhaowang/WSIMLLM/HistoSelect/embeddings/SlideBench-VQA_question_embeddings.pt
+python data_preprocessing/prepare_slidebench_histoselect.py \
+  --csv SlideBench-VQA-TCGA.csv \
+  --output-root /data/yuhaowang/WSILLM/HistoSelect \
+  --feature-root /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/feature \
+  --weak-label-root /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/HistoSelect/weak_labels \
+  --dataset-dir stage_2_vqa_selector_wsi-llava \
+  --train-ratio 0.9 \
+  --embedding-in SlideBench-VQA_question_embeddings.pt \
+  --embedding-out /data/yuhaowang/WSILLM/HistoSelect/embeddings/train_question_embeddings.pt \
+  --test-embedding-out /data/yuhaowang/WSILLM/HistoSelect/embeddings/wsi-llava_test_question_embeddings.pt
 ```
 
+## 4. Preflight Debug
 
-### 2. Training and Evaluation
-
-Both training and evaluation require a stage-2 warmstart checkpoint. Download it from [SlideChat on HuggingFace](https://huggingface.co/General-Medical-AI/SlideChat_Weight/tree/main/stage2_pth) and place it at `/data/yuhaowang/WSIMLLM/HistoSelect/models/stage2.pth`.
-
-HistoSelect fine-tuned checkpoints are available via Google Drive:
-
-> 📥 [**Download HistoSelect weights (Google Drive)**](https://drive.google.com/drive/folders/1x9Pyh--tb7vowRRPh6N6sUQRQruleTx9?usp=sharing)
->
-> - `histoselect_wsi-llava.pth` — HistoSelect trained on WSI-LLaVA
-> - `histoselect_slidechat.pth` — HistoSelect trained on SlideBench-VQA-TCGA
-
-#### 2.1 Training
+Run this before training:
 
 ```bash
+CUDA_VISIBLE_DEVICES=0 \
+NPROC_PER_NODE=1 \
+HISTOSELECT_NCCL_CHECK=0 \
+HISTOSELECT_PREFLIGHT_ONLY=1 \
 bash scripts/histoselect_training.sh
 ```
 
-This launches 4-GPU training with `xtuner/configs/histoselect/stage_2_selector.py`. Switch between WSI-LLaVA and SlideChat datasets by editing the `DATASET` variable at the top of the config. Checkpoints are saved to `work_dirs/histoselect_run/iter_*.pth/`.
+Expected status:
 
+```text
+Local model check ok
+"status": "ok"
+HISTOSELECT_PREFLIGHT_ONLY=1 ... skip training.
+```
 
-#### 2.2 Evaluation
-
-Run `scripts/histoselect_testing.sh` with the trained checkpoint and the appropriate test data:
-
-**WSI-LLaVA**
+For manual data checking:
 
 ```bash
-CKPT=<path-to-your-checkpoint.pth> \
-TEST_JSON=/data/yuhaowang/WSIMLLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/test_merge_cleaned.json \
-QEMB=/data/yuhaowang/WSIMLLM/HistoSelect/embeddings/wsi-llava_test_question_embeddings.pt \
-OUT_DIR=/data/yuhaowang/WSIMLLM/HistoSelect/outputs/eval \
+python xtuner/tools/check_histoselect_data.py \
+  --json /data/yuhaowang/WSILLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/train_merge_cleaned.json \
+  --question-embedding-path /data/yuhaowang/WSILLM/HistoSelect/embeddings/train_question_embeddings.pt \
+  --feature-root /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/feature \
+  --weak-label-root /data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/HistoSelect/weak_labels \
+  --cluster-text-fields-json xtuner/configs/histoselect/cluster_text_fields.json \
+  --max-h5-samples 64
+```
+
+## 5. Training
+
+Important: current Cluster-RL training keeps `per-device batch_size=1` because each WSI has its own cluster-balanced rollout process. To use more 96GB GPU memory, increase `HISTOSELECT_ROLLOUT_NUM` and `HISTOSELECT_ROLLOUT_BATCH_SIZE`, not dataloader batch size.
+
+Default 4-GPU run:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+WORK_DIR=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava \
+bash scripts/histoselect_training.sh
+```
+
+Recommended 96GB-GPU throughput run:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+WORK_DIR=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8 \
+HISTOSELECT_ROLLOUT_NUM=8 \
+HISTOSELECT_ROLLOUT_BATCH_SIZE=8 \
+HISTOSELECT_NUM_WORKERS=4 \
+HISTOSELECT_PREFETCH_FACTOR=4 \
+HISTOSELECT_CPU_THREADS=8 \
+HISTOSELECT_TQDM=True \
+bash scripts/histoselect_training.sh
+```
+
+More aggressive 96GB run:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+WORK_DIR=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout16 \
+HISTOSELECT_ROLLOUT_NUM=16 \
+HISTOSELECT_ROLLOUT_BATCH_SIZE=16 \
+HISTOSELECT_NUM_WORKERS=6 \
+HISTOSELECT_CPU_THREADS=12 \
+bash scripts/histoselect_training.sh
+```
+
+If CUDA OOM happens, reduce in this order:
+
+```text
+HISTOSELECT_ROLLOUT_BATCH_SIZE: 16 -> 8 -> 4
+HISTOSELECT_ROLLOUT_NUM:        16 -> 8 -> 4
+```
+
+Useful training knobs:
+
+```bash
+export HISTOSELECT_SELECTED_PATCH_NUM=512
+export HISTOSELECT_ROLLOUT_NUM=8
+export HISTOSELECT_ROLLOUT_BATCH_SIZE=8
+export HISTOSELECT_GRAD_ACCUM=2
+export HISTOSELECT_MAX_EPOCHS=3
+export HISTOSELECT_SAVE_STEPS=1000
+export HISTOSELECT_LOG_INTERVAL=10
+export PORT=29540
+```
+
+NCCL settings are handled by the script. On this H20/NCCL environment, `NCCL_NVLS_ENABLE=0` is required to avoid early `broadcast` failures.
+
+## 6. Ablation Experiments
+
+The ablation driver trains every grid point on GPUs `0,1,2,3`, evaluates the
+checkpoint automatically, and stores all results under:
+
+```text
+/data/yuhaowang/WSILLM/HistoSelect/ablation/<ablation_name>/
+```
+
+Each run uses nested folders:
+
+```text
+<ablation_name>/
+  patch512_rollout8_rl1p0_attn512_longFalse/
+    train/                  # checkpoints and train config
+    eval/                   # predictions.json, metrics.json, metrics_by_category.csv
+    logs/                   # captured train/eval stdout
+    run_config.json
+  ablation_summary.csv
+  ablation_category_metrics.csv
+  grid.tsv
+```
+
+Dry run to inspect the grid without training:
+
+```bash
+HISTOSELECT_ABLATION_DRY_RUN=1 \
+HISTOSELECT_ABLATION_NAME=diagnosis_grid_dryrun \
+bash scripts/run_histoselect_ablation.sh
+```
+
+Fast smoke ablation:
+
+```bash
+HISTOSELECT_ABLATION_NAME=debug_ablation_smoke \
+HISTOSELECT_ABLATION_PATCH_GRID="512" \
+HISTOSELECT_ABLATION_ROLLOUT_GRID="4" \
+HISTOSELECT_ABLATION_RL_WEIGHT_GRID="1.0" \
+HISTOSELECT_ABLATION_ATTN_DIM_GRID="512" \
+HISTOSELECT_ABLATION_MAX_ITERS=2 \
+bash scripts/run_histoselect_ablation.sh
+```
+
+Diagnosis-focused grid:
+
+```bash
+HISTOSELECT_ABLATION_NAME=diagnosis_grid_patch_rollout_rl \
+HISTOSELECT_ABLATION_PATCH_GRID="512 768 1024" \
+HISTOSELECT_ABLATION_ROLLOUT_GRID="4 8" \
+HISTOSELECT_ABLATION_RL_WEIGHT_GRID="0.5 1.0 2.0" \
+HISTOSELECT_ABLATION_ATTN_DIM_GRID="512" \
+HISTOSELECT_ABLATION_LONGNET_GRID="False" \
+HISTOSELECT_ABLATION_MAX_EPOCHS=3 \
+HISTOSELECT_ABLATION_SAVE_STEPS=1000 \
+bash scripts/run_histoselect_ablation.sh
+```
+
+Useful overrides:
+
+```bash
+export HISTOSELECT_ABLATION_TRAIN_GPUS=0,1,2,3
+export HISTOSELECT_ABLATION_EVAL_GPUS=0
+export HISTOSELECT_ABLATION_ROOT=/data/yuhaowang/WSILLM/HistoSelect/ablation/my_grid
+export HISTOSELECT_ABLATION_SKIP_EXISTING=1
+export HISTOSELECT_ABLATION_CONTINUE_ON_ERROR=1
+```
+
+Rebuild CSV summaries from finished runs:
+
+```bash
+python xtuner/tools/summarize_histoselect_ablation.py \
+  /data/yuhaowang/WSILLM/HistoSelect/ablation/diagnosis_grid_patch_rollout_rl
+```
+
+Result files:
+
+```text
+ablation_summary.csv
+  one row per run, including overall accuracy and Microscopy/Diagnosis/Clinical
+  accuracy columns.
+
+ablation_category_metrics.csv
+  one row per run per category. It includes broad_category, narrow_category,
+  and tumor grouped accuracies.
+
+*/eval/metrics_by_category.csv
+  per-run detailed category metrics.
+```
+
+## 7. Watch Progress
+
+Interactive runs show a rank-0 tqdm bar by default.
+
+For background training:
+
+```bash
+mkdir -p /data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8
+LOG=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/train_$(date +%Y%m%d_%H%M%S).log
+
+setsid bash -c 'cd /home/yuhaowang/project/WSIMLLM/HistoSelect && \
+  CUDA_VISIBLE_DEVICES=0,1,2,3 \
+  WORK_DIR=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8 \
+  HISTOSELECT_ROLLOUT_NUM=8 \
+  HISTOSELECT_ROLLOUT_BATCH_SIZE=8 \
+  bash scripts/histoselect_training.sh' \
+  > "$LOG" 2>&1 < /dev/null &
+
+echo $! > /data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/train.pid
+tail -f "$LOG"
+```
+
+Check latest iteration:
+
+```bash
+rg "Iter\\(train\\)" /data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/*.log | tail
+```
+
+Check GPU memory:
+
+```bash
+watch -n 2 nvidia-smi
+```
+
+Verbose per-sample selector logs are off by default. Enable only for debugging:
+
+```bash
+export HISTOSELECT_SELECTION_LOG=1
+export HISTOSELECT_SELECTION_STDOUT=1
+export HISTOSELECT_SELECTION_FILE=1
+export HISTOSELECT_SELECTION_LOG_PATH=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/selection.txt
+```
+
+## 8. Inference
+
+Choose a checkpoint:
+
+```bash
+ls -lh /data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/iter_*.pth
+```
+
+Run evaluation:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+CKPT=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/iter_2118.pth  \
+OUT_DIR=/data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava \
 bash scripts/histoselect_testing.sh
 ```
 
-**SlideChat (SlideBench-VQA-TCGA)**
+Override test data if needed:
 
 ```bash
-CKPT=<path-to-your-checkpoint.pth> \
-TEST_JSON=/data/yuhaowang/WSIMLLM/HistoSelect/instruct/stage_2_vqa_selector_slidechat/SlideBench-VQA-TCGA.json \
-QEMB=/data/yuhaowang/WSIMLLM/HistoSelect/embeddings/SlideBench-VQA-TCGA_question_embeddings.pt \
-OUT_DIR=/data/yuhaowang/WSIMLLM/HistoSelect/outputs/eval \
+CUDA_VISIBLE_DEVICES=0 \
+CKPT=/data/yuhaowang/WSILLM/HistoSelect/work_dirs/cluster_rl_wsi_llava_rollout8/iter_XXXX.pth \
+TEST_JSON=/path/to/test.json \
+QEMB=/path/to/test_question_embeddings.pt \
+OUT_DIR=/data/yuhaowang/WSILLM/HistoSelect/outputs/eval_custom \
 bash scripts/histoselect_testing.sh
 ```
 
-Predictions are saved to `/data/yuhaowang/WSIMLLM/HistoSelect/outputs/eval/predictions.json`.
+Outputs:
 
-
-## 🤝 Acknowledgments
-
-- [SlideChat](https://github.com/uni-medical/SlideChat) — the WSI VQA pipeline our framework is built on.
-- [WSI-LLaVA](https://github.com/XinhengLyu/WSI-LLaVA) — provide WSI-Bench dataset.
-- [DSMIL](https://github.com/binli123/dsmil-wsi) & [CLAM](https://github.com/mahmoodlab/CLAM) — data preprocessing (WSI tiling and patch feature extraction).
-- [CONCH](https://github.com/mahmoodlab/CONCH) — the vision-language model used for tissue segmentation and question-embedding generation.
-
-
-## ✏️ Reference
-
-If you find HistoSelect useful in your research or applications, please consider giving a star ⭐ and citing using the following BibTeX:
-
-```bibtex
-@inproceedings{huang2026act,
-  title={Act Like a Pathologist: Tissue-Aware Whole Slide Image Reasoning},
-  author={Huang, Wentao and Lyu, Weimin and Lou, Peiliang and Hu, Qingqiao and Hu, Xiaoling and Abousamra, Shahira and Han, Wenchao and Guo, Ruifeng and Zhou, Jiawei and Chen, Chao and Wang, Chen},
-  booktitle={CVPR},
-  year={2026}
-}
+```text
+/data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/predictions.json
+/data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/metrics.json
+/data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/metrics_by_category.csv
 ```
-# PathMLLM
-# PathMLLM
-# PathMLLM
-# PathMLLM
+
+Each prediction includes:
+
+```text
+Answer
+Output
+patch_counts
+sampler_selection_rate
+cluster_quota
+selected_cluster_counts
+```
+
+## 9. Performance Metrics
+
+The testing script automatically runs:
+
+```bash
+python xtuner/tools/evaluate_histoselect_predictions.py \
+  /data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/predictions.json \
+  --test-json /data/yuhaowang/WSILLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/test_merge_cleaned.json \
+  --group-fields broad_category narrow_category tumor \
+  --out /data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/metrics.json \
+  --csv-out /data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/metrics_by_category.csv
+```
+
+The metrics file reports:
+
+```text
+closed_choice_total
+closed_choice_parsed
+closed_choice_correct
+closed_choice_accuracy
+closed_choice_parse_rate
+by_broad_category
+by_narrow_category
+by_tumor
+```
+
+Recompute metrics manually:
+
+```bash
+python xtuner/tools/evaluate_histoselect_predictions.py \
+  /data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/predictions.json \
+  --test-json /data/yuhaowang/WSILLM/HistoSelect/instruct/stage_2_vqa_selector_wsi-llava/test_merge_cleaned.json \
+  --group-fields broad_category narrow_category tumor \
+  --csv-out /data/yuhaowang/WSILLM/HistoSelect/outputs/eval_wsi_llava/metrics_by_category.csv
+```
+
+## 10. Important Files
+
+```text
+xtuner/configs/histoselect/stage_2_selector.py
+xtuner/model/llava_selector.py
+xtuner/model/cluster_rl_selector.py
+xtuner/engine/hooks/tqdm_progress_hook.py
+scripts/histoselect_training.sh
+scripts/histoselect_testing.sh
+xtuner/tools/check_histoselect_data.py
+xtuner/tools/check_hf_model.py
+xtuner/tools/evaluate_histoselect_predictions.py
+xtuner/tools/summarize_histoselect_ablation.py
+data_preprocessing/prepare_slidebench_histoselect.py
+```
+
+## 11. Common Issues
+
+NCCL invalid argument during startup:
+
+```bash
+export NCCL_NVLS_ENABLE=0
+```
+
+Model tries to download weights:
+
+```bash
+export HISTOSELECT_LLM_INIT_FROM_CONFIG=1
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+```
+
+`flash_attn_func is not None` assertion:
+
+```bash
+export HISTOSELECT_ENABLE_LONG_NET=False
+```
+
+GPU memory still too low:
+
+```bash
+export HISTOSELECT_ROLLOUT_NUM=16
+export HISTOSELECT_ROLLOUT_BATCH_SIZE=16
+```
+
+Out of memory:
+
+```bash
+export HISTOSELECT_ROLLOUT_BATCH_SIZE=8
+```

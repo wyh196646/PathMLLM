@@ -13,7 +13,8 @@ from mmengine import print_log
 from mmengine.config import Config, ConfigDict
 from mmengine.model import BaseModel
 from peft import get_peft_model, prepare_model_for_kbit_training
-from transformers import (AddedToken, AutoConfig, CLIPImageProcessor,
+from transformers import (AddedToken, AutoConfig, AutoModelForCausalLM,
+                          CLIPImageProcessor,
                           CLIPVisionModel, LlamaForCausalLM,
                           LlamaTokenizerFast, LlavaConfig,
                           LlavaForConditionalGeneration, LlavaProcessor)
@@ -21,201 +22,21 @@ from transformers.integrations import is_deepspeed_zero3_enabled
 from peft import LoraConfig, get_peft_model
 
 from xtuner.registry import BUILDER
-from xtuner.utils import DEFAULT_IMAGE_TOKEN
+from xtuner.utils import DEFAULT_IMAGE_TOKEN, IGNORE_INDEX
 from .modules import ProjectorConfig, ProjectorModel, dispatch_modules
 from .modules.dispatch import SUPPORT_FLASH1, SUPPORT_FLASH2
 from .utils import (LoadWoInit, find_all_linear_names,
                     get_peft_model_state_dict, guess_load_checkpoint,
                     make_inputs_require_grad,
                     prepare_inputs_labels_for_multimodal, traverse_dict)
+from .cluster_rl_selector import (ClusterAwareSelector,
+                                  cluster_balanced_sample,
+                                  cluster_balanced_sample_with_logprob,
+                                  cluster_balanced_topk,
+                                  compute_cluster_quota)
 
 from .torchscale.model.LongNet import make_longnet_from_name
 import torch.nn.functional as F
-
-
-# The PatchSelector class
-class PatchSelector(nn.Module):
-    """
-    Predicts an independent selection probability for each patch within a group.
-    """
-    def __init__(self, visual_dim, question_dim, embed_dim=1024):
-        super().__init__()
-        self.question_proj = nn.Linear(question_dim, visual_dim)
-        
-        mlp_input_dim = visual_dim + visual_dim
-        
-        self.mlp_score_head = nn.Sequential(
-            nn.Linear(mlp_input_dim, embed_dim),
-            nn.LayerNorm(embed_dim),
-            nn.GELU(),
-            nn.Linear(embed_dim, 1)
-        )
-
-    def forward(self, patches_in_group, question_embedding):
-        q_embed = question_embedding.squeeze(0)
-        q_embed_expanded = q_embed.expand(patches_in_group.shape[0], -1)
-        
-        q_embed_projected = self.question_proj(
-            q_embed_expanded.to(patches_in_group.dtype) 
-        )
-        
-        combined_features = torch.cat([patches_in_group, q_embed_projected], dim=-1)
-        
-        # Get logits from the MLP
-        logits = self.mlp_score_head(combined_features).squeeze(-1)
-        
-        # Apply sigmoid to get independent probabilities
-        patch_probabilities = torch.sigmoid(logits)
-        
-        # Return both logits and probabilities
-        return patch_probabilities, logits
-
-
-class SimpleGroupSelector(nn.Module):
-    """
-    A simplified selector that processes each group independently.
-    
-    It concatenates each group's prototype with the question embedding and uses a 
-    shared MLP to predict a selection score for each group.
-    """
-    def __init__(self, visual_dim, question_dim, embed_dim, K, **kwargs):
-        """
-        Initializes the SimpleGroupSelector.
-
-        Args:
-            visual_dim (int): The feature dimension of the group prototypes.
-            question_dim (int): The feature dimension of the question embedding.
-            embed_dim (int): The internal hidden dimension for the MLP.
-            K (int): The total number of groups.
-            **kwargs: Ignores unused arguments (like 'num_heads') to maintain a 
-                      compatible interface.
-        """
-        super().__init__()
-        self.K = K
-        mlp_input_dim = visual_dim + question_dim
-        
-        self.mlp_score_head = nn.Sequential(
-            nn.Linear(mlp_input_dim, embed_dim),
-            nn.LayerNorm(embed_dim),
-            nn.GELU(),
-            nn.Linear(embed_dim, 1)
-        )
-
-    def forward(self, group_prototypes, question_embedding, attention_mask=None):
-        """
-        Forward pass for the SimpleGroupSelector.
-
-        Args:
-            group_prototypes (torch.Tensor): Tensor of group prototypes. 
-                                             Shape: [B, K, visual_dim]
-            question_embedding (torch.Tensor): Tensor of the question embedding. 
-                                               Shape: [B, question_dim]
-            attention_mask (torch.Tensor, optional): This argument is ignored but is
-                                                     kept for interface compatibility.
-        
-        Returns:
-            torch.Tensor: The independent selection score for each group. 
-                          Shape: [B, K]
-        """
-        B, K, _ = group_prototypes.shape
-
-        # Expand the question embedding to match the number of groups
-        q_embed_expanded = question_embedding.unsqueeze(1).expand(-1, K, -1)
-        
-        # Concatenate features for each group
-        combined_features = torch.cat([group_prototypes, q_embed_expanded], dim=-1)
-        
-        # Get logits from the MLP
-        logits = self.mlp_score_head(combined_features).squeeze(-1)
-        
-        # Apply sigmoid to get independent selection scores between (0, 1)
-        selection_scores = torch.sigmoid(logits)
-        
-        return selection_scores, logits
-
-
-class GroupSelector(nn.Module):
-    """
-    A group selector that uses a full self-attention mechanism (Transformer) to
-    predict selection probabilities in a global context.
-    
-    It processes the question and all group prototypes together, allowing it to
-    make more sophisticated, context-aware decisions about the importance of each group.
-    """
-    def __init__(self, visual_dim, question_dim, embed_dim, K, num_heads=8):
-        """
-        Initializes the GroupSelector.
-
-        Args:
-            visual_dim (int): The feature dimension of the group prototypes.
-            question_dim (int): The feature dimension of the question embedding.
-            embed_dim (int): The internal dimension for the model (Transformer d_model).
-            K (int): The total number of groups.
-            num_heads (int): The number of attention heads for the Transformer.
-        """
-        super().__init__()
-        self.K = K
-        self.visual_proj = nn.Linear(visual_dim, embed_dim)
-        self.question_proj = nn.Linear(question_dim, embed_dim)
-        self.positional_embedding = nn.Embedding(K + 1, embed_dim)
-        
-        self.transformer_layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim, nhead=num_heads, batch_first=True, dropout=0.1)
-        
-        self.mlp_score_head = nn.Sequential(
-            nn.LayerNorm(embed_dim),
-            nn.Linear(embed_dim, embed_dim // 2),
-            nn.GELU(),
-            nn.Linear(embed_dim // 2, 1))
-
-    def forward(self, group_prototypes, question_embedding, attention_mask=None):
-        """
-        Forward pass for the TransformerGroupSampler.
-
-        Args:
-            group_prototypes (torch.Tensor): Tensor of group prototypes. 
-                                             Shape: [B, K, visual_dim]
-            question_embedding (torch.Tensor): Tensor of the question embedding. 
-                                               Shape: [B, question_dim]
-            attention_mask (torch.Tensor, optional): Mask to ignore non-existent groups. 
-                                                     Shape: [B, K+1].
-
-        Returns:
-            (torch.Tensor, torch.Tensor): 
-                - The independent sampling ratios for each group after sigmoid. Shape: [B, K]
-                - The raw logits for each group before sigmoid. Shape: [B, K]
-        """
-        B, K, _ = group_prototypes.shape
-        
-        # Step 1: Project inputs to the model's uniform embedding dimension
-        projected_prototypes = self.visual_proj(group_prototypes)
-        projected_question = self.question_proj(question_embedding)
-        
-        # Step 2: Form a single sequence of [question, group_1, ..., group_K]
-        question_token = projected_question.unsqueeze(1)
-        sequence = torch.cat([question_token, projected_prototypes], dim=1)
-        
-        # Step 3: Add learnable positional embeddings to give each slot an identity
-        positions = torch.arange(0, K + 1, device=sequence.device).unsqueeze(0)
-        pos_enc = self.positional_embedding(positions)
-        sequence_with_pos = sequence + pos_enc
-        
-        # Step 4: Pass the sequence through the Transformer to get contextual embeddings
-        output_sequence = self.transformer_layer(
-            src=sequence_with_pos,
-            src_key_padding_mask=attention_mask
-        )
-        
-        # Step 5: Extract only the outputs corresponding to the group tokens
-        group_outputs = output_sequence[:, 1:, :]
-        
-        # Step 6: Pass each group's contextual embedding through an MLP to get a logit
-        logits = self.mlp_score_head(group_outputs).squeeze(-1)
-        
-        # Step 7: Apply sigmoid to get independent selection probility between (0, 1)
-        selection_probs = torch.sigmoid(logits)
-        
-        return selection_probs, logits
 
 def convert_state_dict_to_hf(state_dict, mapping):
     new_state_dict = {}
@@ -254,20 +75,21 @@ class LLaVAModel_Selector(BaseModel):
                  enable_long_net=True,
                  
                  use_selector=True,
-                 selector_type='simple',
+                 selector_type='question_guided_cross_attention',
                  question_embedding_dim=512,
                  num_groups=13,
-                 beta_initial=0.0,
-                 beta_final=0.2,
-                 gamma_initial=0.0,
-                 gamma_final=0.1,
+                 cluster_text_fields=None,
+                 selected_patch_num=512,
+                 rollout_num=4,
+                 rollout_batch_size=None,
+                 selector_attn_dim=512,
+                 selector_hidden_dim=1024,
+                 selector_rl_weight=1.0,
                  max_iters=5000,
-                 group_prior_temperature=1.0,
-                 group_prior_bias=0.0,
-                 patch_prior_temperature=1.0,
-                 patch_prior_bias=0.0,
                  text_encoder = 'conch',
-                 log_path=None):
+                 log_path=None,
+                 selection_log_stdout=None,
+                 selection_log_file=None):
         super().__init__()
         
         self.enable_long_net = enable_long_net
@@ -312,84 +134,119 @@ class LLaVAModel_Selector(BaseModel):
         
         self.question_prior_proj = nn.Linear(
             question_embedding_dim, self.llm.config.hidden_size)
-        self.group_prior_temperature = group_prior_temperature
-        self.group_prior_bias = group_prior_bias
-        self.patch_prior_temperature = patch_prior_temperature
-        self.patch_prior_bias = patch_prior_bias
-        
-        if text_encoder == 'conch':
-            logit_scale_value = 4.0315 # the scaling factor for conch text encoder
-            print(f"Using fixed logit_scale for 'conch': {logit_scale_value}")
-        else:
-            logit_scale_value = 0.0
-            print(f"Using default logit_scale: {logit_scale_value}")
-        self.register_buffer('logit_scale', torch.tensor(logit_scale_value))
-        
-        self.beta_initial = beta_initial
-        self.beta_final = beta_final
-        self.beta = self.beta_initial
-        self.gamma_initial = gamma_initial
-        self.gamma_final = gamma_final
-        self.gamma = self.gamma_initial
-        
         self.max_iters = max_iters
-        self.num_groups = num_groups
+        self.cluster_text_fields = list(cluster_text_fields or [
+            "malignant tissue", "benign tissue", "stroma", "lymphocytes",
+            "necrosis", "adipose tissue", "tissue artifact", "blood vessel",
+            "extracellular mucin", "nerve", "hemorrhage", "smooth muscle",
+            "plasma cells"
+        ])
+        self.num_clusters = len(self.cluster_text_fields)
+        self.num_groups = self.num_clusters
+        if num_groups != self.num_clusters:
+            print(
+                f"num_groups={num_groups} is ignored; using "
+                f"{self.num_clusters} cluster_text_fields.")
+        self.selected_patch_num = int(selected_patch_num)
+        self.rollout_num = int(rollout_num)
+        self.rollout_batch_size = (
+            int(rollout_batch_size)
+            if rollout_batch_size is not None and int(rollout_batch_size) > 0
+            else self.rollout_num)
+        self.selector_rl_weight = float(selector_rl_weight)
+        print(
+            "Cluster-RL policy training enabled: "
+            f"rollout_num={self.rollout_num}, "
+            f"rollout_batch_size={self.rollout_batch_size}, "
+            f"selected_patch_num={self.selected_patch_num}, "
+            "reward=-answer_loss, "
+            "selector_update=group_relative_policy_gradient")
         
         self.register_buffer('_iter_counter', torch.tensor(0, dtype=torch.long))
 
         self.use_selector = use_selector
-        self.group_selector = None
-        self.patch_selector = None
+        self.cluster_selector = None
 
         if self.use_selector:
-            # 1. Initialize the Group Selector
-            selector_kwargs = {
-                'visual_dim': self.llm.config.hidden_size,
-                'question_dim': self.llm.config.hidden_size,
-                'embed_dim': 1024,
-                'K': self.num_groups,
-                'num_heads': 8
-            }
-            if selector_type == 'simple':
-                print("Initializing with SimpleGroupSelector as GroupSelector.")
-                self.group_selector = SimpleGroupSelector(**selector_kwargs)
-            elif selector_type == 'transformer':
-                print("Initializing with GroupSelector.")
-                self.group_selector = GroupSelector(**selector_kwargs)
-            else:
-                raise ValueError(f"A valid 'selector_type' ('simple' or 'transformer') is required when use_selector is True.")
-            
-            # 2. Initialize the Patch Selector
-            print("Initializing with PatchSelector.")
-            self.patch_selector = PatchSelector(
-                visual_dim=self.llm.config.hidden_size,
-                question_dim=self.llm.config.hidden_size
+            if selector_type != 'question_guided_cross_attention':
+                raise ValueError(
+                    "Cluster-RL Token Selector requires "
+                    "selector_type='question_guided_cross_attention'.")
+            print("Initializing ClusterAwareSelector.")
+            self.cluster_selector = ClusterAwareSelector(
+                patch_dim=self.llm.config.hidden_size,
+                question_dim=self.llm.config.hidden_size,
+                num_clusters=self.num_clusters,
+                attn_dim=selector_attn_dim,
+                hidden_dim=selector_hidden_dim,
             )
             
         else:
-            print("Hierarchical selection is disabled. The model will use all patches.")
+            print("Cluster-RL selection is disabled. The model will use all patches.")
         
-        # log path and log function — defaults to <cwd>/selection.txt when
-        # `log_path` is not provided. The training launcher (xtuner) sets cwd
-        # to the work_dir, so by default the file lands inside the run dir.
-        self.log_path = log_path if log_path is not None else os.path.join(
-            os.getcwd(), 'selection.txt')
-        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        def _env_flag(name, default=False):
+            value = os.getenv(name)
+            if value is None:
+                return default
+            return value.strip().lower() in {'1', 'true', 'yes', 'y', 'on'}
+
+        selection_log_enabled = _env_flag('HISTOSELECT_SELECTION_LOG', False)
+        self.selection_log_stdout = (
+            selection_log_stdout if selection_log_stdout is not None
+            else _env_flag('HISTOSELECT_SELECTION_STDOUT',
+                           selection_log_enabled))
+        self.selection_log_file = (
+            selection_log_file if selection_log_file is not None
+            else _env_flag('HISTOSELECT_SELECTION_FILE',
+                           selection_log_enabled))
+
+        env_log_path = os.getenv('HISTOSELECT_SELECTION_LOG_PATH')
+        self.log_path = (
+            log_path if log_path is not None else
+            env_log_path if env_log_path else
+            os.path.join(os.getcwd(), 'selection.txt'))
+        log_dir = os.path.dirname(self.log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
         def _log_to_file(message: str):
             with open(self.log_path, 'a', encoding='utf-8') as f:
                 f.write(message + '\n')
         self._log = _log_to_file
 
+        self.use_llm_lora = llm_lora is not None
+        self.use_visual_encoder_lora = False
+
+        if pretrained_pth is not None: # load the pretrained checkpoint
+            pretrained_state_dict = guess_load_checkpoint(pretrained_pth)
+
+            load_info = self.load_state_dict(pretrained_state_dict, strict=False)
+            missing_keys = getattr(load_info, 'missing_keys', [])
+            unexpected_keys = getattr(load_info, 'unexpected_keys', [])
+            print_log(
+                f'Load pretrained weight from {pretrained_pth} '
+                f'(missing={len(missing_keys)}, unexpected={len(unexpected_keys)})',
+                'current')
+            if missing_keys:
+                print_log(
+                    'First missing pretrained keys: '
+                    f'{missing_keys[:20]}',
+                    'current')
+            if unexpected_keys:
+                print_log(
+                    'First unexpected pretrained keys: '
+                    f'{unexpected_keys[:20]}',
+                    'current')
+
         if self.freeze_llm:
             print('freeze_llm')
-            self.llm.requires_grad_(False)        
+            self.llm.requires_grad_(False)
         if self.freeze_long_net:
             print('freeze_long_net')
             self.LongNet_encoder.requires_grad_(False)
         if self.freeze_projector:
             print('freeze_projector')
             self.projector.requires_grad_(False)
-            
+
         if llm_lora is not None:
             print("Found LoRA config, preparing model for LoRA training via helper function...")
             self._prepare_llm_for_lora(llm_lora)
@@ -406,15 +263,17 @@ class LLaVAModel_Selector(BaseModel):
             "LLM": self.llm,
             "LongNet Encoder": self.LongNet_encoder,
             "Projector": self.projector,
-            "Group Selector": self.group_selector,
-            "Patch Selector": self.patch_selector,
-            "Prior Projector": self.question_prior_proj
+            "Cluster Selector": self.cluster_selector,
+            "Question Projector": self.question_prior_proj
         }
 
         total_trainable_params = 0
 
         # Iterate through each module to check its parameters
         for name, module in modules_to_check.items():
+            if module is None:
+                print(f"Module: {name:<20} | Status: DISABLED             | Trainable params: 0")
+                continue
             # Calculate total and trainable parameters for the current module
             module_params = sum(p.numel() for p in module.parameters())
             module_trainable_params = sum(p.numel() for p in module.parameters() if p.requires_grad)
@@ -450,64 +309,15 @@ class LLaVAModel_Selector(BaseModel):
             # enable gradient (activation) checkpointing for memory efficiency
             self.gradient_checkpointing_enable()
 
-        self.use_llm_lora = None
-        self.use_visual_encoder_lora =  None
-
-        if self.use_llm_lora:
-            self._prepare_llm_for_lora(llm_lora, use_activation_checkpointing)
-
-        if pretrained_pth is not None: # load the pretrained checkpoint
-            pretrained_state_dict = guess_load_checkpoint(pretrained_pth)
-
-            self.load_state_dict(pretrained_state_dict, strict=False)
-            print_log(f'Load pretrained weight from {pretrained_pth}',
-                      'current')
-
         self.visual_select_layer = visual_select_layer
 
         self._is_init = True
 
         self.is_first_iter = True
         
-    def _pairwise_cosine_similarity(self, x: torch.Tensor) -> torch.Tensor:
-        """Calculates pairwise cosine similarity for a batch of vectors."""
-        x_norm = F.normalize(x, p=2, dim=1)
-        return torch.mm(x_norm, x_norm.t())
-    
-    def _divprune_sampler(self, group_patches: torch.Tensor, num_to_sample: int) -> torch.Tensor:
-        """
-        Selects a diverse subset of patches from a group using DivPrune's logic.
-        """
-        num_patches_in_group = group_patches.shape[0]
-        if num_to_sample >= num_patches_in_group:
-            return torch.arange(num_patches_in_group, device=group_patches.device)
-        if num_to_sample <= 0:
-            return torch.tensor([], dtype=torch.long, device=group_patches.device)
-
-        with torch.no_grad():
-            distance_matrix = 1.0 - self._pairwise_cosine_similarity(group_patches)
-            selected_indices = torch.empty(num_to_sample, dtype=torch.long, device=group_patches.device)
-            
-            first_idx = torch.argmax(distance_matrix.sum(dim=1))
-            selected_indices[0] = first_idx
-            min_distances = distance_matrix[first_idx, :].clone()
-
-            for i in range(1, num_to_sample):
-                next_idx = torch.argmax(min_distances)
-                selected_indices[i] = next_idx
-                min_distances[next_idx] = -1.0 
-                
-                distances_to_new_point = distance_matrix[next_idx, :]
-                min_distances = torch.minimum(min_distances, distances_to_new_point)
-                
-        return selected_indices
-        
     def _update_weight(self):
-        """Anneals beta during training based on iteration progress."""
-        if self.training and self.max_iters > 0:
-            progress = min(self._iter_counter.item() / self.max_iters, 1.0)
-            self.beta = self.beta_initial + (self.beta_final - self.beta_initial) * progress
-            self.gamma = self.gamma_initial + (self.gamma_final - self.gamma_initial) * progress
+        """Kept for backward compatibility with older checkpoints/configs."""
+        return
 
     def _parse_lora_config(self, lora_config):
         if isinstance(lora_config, dict) or isinstance(
@@ -587,8 +397,7 @@ class LLaVAModel_Selector(BaseModel):
             to_return.update(
                 {k: v
                  for k, v in state_dict.items()
-                 if k.startswith(('group_selector.',
-                                  'patch_selector.',
+                 if k.startswith(('cluster_selector.',
                                   'question_prior_proj.'))})
             
         return to_return
@@ -669,12 +478,22 @@ class LLaVAModel_Selector(BaseModel):
     def _dispatch_lm_model_cfg(self, cfg, max_position_embeddings=None):
         cfg = self._prepare_for_qlora_zero3(cfg)
         pretrained_model_name_or_path = cfg.pretrained_model_name_or_path
+        local_files_only = getattr(cfg, 'local_files_only', False)
+        init_from_config = bool(getattr(cfg, 'init_from_config', False))
         llm_cfg = AutoConfig.from_pretrained(
-            pretrained_model_name_or_path, trust_remote_code=True)
+            pretrained_model_name_or_path,
+            trust_remote_code=True,
+            local_files_only=local_files_only)
         cfg, llm_cfg = self._prepare_for_flash_attn(cfg, llm_cfg)
         if max_position_embeddings is not None:
             cfg, llm_cfg = self._prepare_for_long_context_training(
                 cfg, llm_cfg, max_position_embeddings)
+        if init_from_config:
+            cfg.type = AutoModelForCausalLM.from_config
+            cfg.pop('pretrained_model_name_or_path', None)
+            cfg.pop('local_files_only', None)
+            cfg.pop('init_from_config', None)
+            cfg.config = llm_cfg
         return cfg
 
     def _build_from_cfg_or_module(self, cfg_or_mod):
@@ -686,229 +505,306 @@ class LLaVAModel_Selector(BaseModel):
         else:
             raise NotImplementedError
 
+    def _metadata_value(self, value, index=0):
+        if isinstance(value, (list, tuple)):
+            return value[index] if len(value) > index else None
+        return value
+
+    def _prepare_llm_inputs(self, base_data, pixel_values):
+        llm_data = dict(base_data)
+        llm_data['pixel_values'] = pixel_values
+        return prepare_inputs_labels_for_multimodal(llm=self.llm, **llm_data)
+
+    def _repeat_base_data(self, base_data, repeat_count):
+        repeated = {}
+        for key, value in base_data.items():
+            if torch.is_tensor(value) and value.dim() > 0 and value.shape[0] == 1:
+                repeats = [repeat_count] + [1] * (value.dim() - 1)
+                repeated[key] = value.repeat(*repeats)
+            elif isinstance(value, (list, tuple)) and len(value) == 1:
+                repeated[key] = list(value) * repeat_count
+            else:
+                repeated[key] = value
+        return repeated
+
+    def _per_sample_lm_loss(self, outputs, labels):
+        logits = outputs.logits
+        shift_logits = logits[..., :-1, :].contiguous().float()
+        shift_labels = labels[..., 1:].contiguous()
+        flat_loss = F.cross_entropy(
+            shift_logits.view(-1, shift_logits.size(-1)),
+            shift_labels.view(-1),
+            ignore_index=IGNORE_INDEX,
+            reduction='none')
+        token_loss = flat_loss.view(shift_labels.shape)
+        valid_mask = shift_labels.ne(IGNORE_INDEX)
+        token_count = valid_mask.sum(dim=1).clamp_min(1)
+        return (token_loss * valid_mask).sum(dim=1) / token_count
+
+    def _batched_rollout_answer_losses(self, base_data, patch_features,
+                                       rollout_indices):
+        losses = []
+        batch_size = max(1, min(self.rollout_batch_size, len(rollout_indices)))
+        for start in range(0, len(rollout_indices), batch_size):
+            batch_indices = rollout_indices[start:start + batch_size]
+            if not batch_indices:
+                continue
+
+            first_len = int(batch_indices[0].numel())
+            can_batch = all(int(item.numel()) == first_len
+                            for item in batch_indices)
+            if can_batch:
+                selected_pixel_values = torch.cat([
+                    patch_features.index_select(1, item.to(patch_features.device))
+                    for item in batch_indices
+                ], dim=0)
+                rollout_data = self._repeat_base_data(
+                    base_data, len(batch_indices))
+                llm_inputs = self._prepare_llm_inputs(
+                    rollout_data, selected_pixel_values)
+                outputs = self.llm(**llm_inputs)
+                losses.extend(self._per_sample_lm_loss(
+                    outputs, llm_inputs['labels']).detach().unbind(0))
+            else:
+                for selected_indices in batch_indices:
+                    selected_pixel_values = patch_features.index_select(
+                        1, selected_indices.to(patch_features.device))
+                    llm_inputs = self._prepare_llm_inputs(
+                        base_data, selected_pixel_values)
+                    losses.append(self.llm(**llm_inputs).loss.detach())
+        return losses
+
+    def _project_patch_features(self, pixel_values):
+        feat_to_proj = pixel_values.to(self.llm.dtype)
+        if self.enable_long_net:
+            long_net_output = self.LongNet_encoder(
+                src_tokens=None,
+                token_embeddings=feat_to_proj.permute(1, 0, 2))["encoder_out"]
+            feat_to_proj = long_net_output.permute(1, 0, 2)
+        return self.projector(feat_to_proj.to(self.llm.dtype))
+
+    def _valid_patch_inputs(self, patch_features, cluster_ids, coords):
+        bsz, num_patches, _ = patch_features.shape
+        cluster_ids = cluster_ids.to(patch_features.device).long()
+        if cluster_ids.dim() == 1:
+            cluster_ids = cluster_ids.unsqueeze(0)
+        cluster_ids = cluster_ids[:, :num_patches]
+        present_ids = cluster_ids[cluster_ids >= 0]
+        if present_ids.numel() > 0 and int(present_ids.max().item()) >= self.num_clusters:
+            raise ValueError(
+                f'cluster id {int(present_ids.max().item())} exceeds '
+                f'num_clusters={self.num_clusters}. Check cluster_text_fields.')
+
+        valid_mask = cluster_ids >= 0
+        if valid_mask.shape[1] < num_patches:
+            pad_len = num_patches - valid_mask.shape[1]
+            valid_mask = F.pad(valid_mask, (0, pad_len), value=False)
+            cluster_ids = F.pad(cluster_ids, (0, pad_len), value=-1)
+
+        if coords is not None:
+            coords = coords.to(patch_features.device).long()
+            if coords.dim() == 2:
+                coords = coords.unsqueeze(0)
+            coords = coords[:, :num_patches]
+        return cluster_ids, coords, valid_mask
+
+    def _selected_cluster_summary(self, selected_indices, cluster_ids):
+        summary = {}
+        selected_clusters = cluster_ids.index_select(0, selected_indices)
+        for cid in torch.unique(selected_clusters, sorted=True).tolist():
+            if cid < 0:
+                continue
+            name = self.cluster_text_fields[int(cid)] if int(cid) < len(
+                self.cluster_text_fields) else str(int(cid))
+            summary[name] = int((selected_clusters == int(cid)).sum().item())
+        return summary
+
+    def select_patches_for_inference(self,
+                                     patch_features,
+                                     question_embedding,
+                                     cluster_ids,
+                                     coords=None):
+        cluster_ids, coords, valid_mask = self._valid_patch_inputs(
+            patch_features, cluster_ids, coords)
+        probs, _, _ = self.cluster_selector(
+            patch_features.detach(),
+            question_embedding,
+            cluster_ids,
+            valid_mask=valid_mask)
+        probs_1d = probs[0] if probs.dim() == 2 else probs
+        cluster_ids_1d = cluster_ids[0]
+        coords_1d = coords[0] if coords is not None else None
+        selected_indices = cluster_balanced_topk(
+            probs_1d, cluster_ids_1d, coords_1d, self.selected_patch_num)
+        if selected_indices.numel() == 0 and probs_1d.numel() > 0:
+            selected_indices = torch.topk(
+                probs_1d, k=min(max(1, self.selected_patch_num),
+                                probs_1d.numel())).indices
+        info = {
+            'probs': probs_1d.detach(),
+            'quota': compute_cluster_quota(cluster_ids_1d, self.selected_patch_num),
+            'selected_cluster_counts': self._selected_cluster_summary(
+                selected_indices, cluster_ids_1d)
+        }
+        return selected_indices, info
+
+    def _compute_cluster_rl_loss(self, base_data, patch_features,
+                                 question_embedding, cluster_ids, coords,
+                                 log_info):
+        if patch_features.shape[0] != 1:
+            raise NotImplementedError(
+                'Cluster-RL selector currently expects per-device batch_size=1. '
+                'Use multi-GPU torchrun for data-parallel training.')
+
+        cluster_ids, coords, valid_mask = self._valid_patch_inputs(
+            patch_features, cluster_ids, coords)
+        selector_features = patch_features.detach()
+        probs, _, _ = self.cluster_selector(
+            selector_features, question_embedding, cluster_ids,
+            valid_mask=valid_mask)
+
+        probs_1d = probs.squeeze(0)
+        cluster_ids_1d = cluster_ids.squeeze(0)
+        coords_1d = coords.squeeze(0) if coords is not None else None
+        rollout_num = max(1, self.rollout_num)
+        rollout_indices = []
+        rollout_logprobs = []
+        rollout_losses = []
+
+        for _ in range(rollout_num):
+            selected_indices, rollout_logprob = cluster_balanced_sample_with_logprob(
+                probs_1d, cluster_ids_1d, coords_1d, self.selected_patch_num)
+            if selected_indices.numel() == 0:
+                selected_indices = cluster_balanced_topk(
+                    probs_1d, cluster_ids_1d, coords_1d,
+                    max(1, min(self.selected_patch_num, probs_1d.numel())))
+                rollout_logprob = probs_1d.float().new_zeros(())
+            selected_indices = selected_indices.to(patch_features.device)
+            rollout_indices.append(selected_indices)
+            rollout_logprobs.append(rollout_logprob)
+
+        with torch.no_grad():
+            rollout_losses = self._batched_rollout_answer_losses(
+                base_data, patch_features, rollout_indices)
+
+        rollout_loss_tensor = torch.stack(rollout_losses)
+        rewards = -rollout_loss_tensor
+        best_rollout_id = int(torch.argmin(rollout_loss_tensor).item())
+        best_indices = rollout_indices[best_rollout_id]
+        best_pixel_values = patch_features.index_select(1, best_indices)
+        best_inputs = self._prepare_llm_inputs(base_data, best_pixel_values)
+        llm_loss = self.llm(**best_inputs).loss
+
+        if rollout_num > 1:
+            reward_std = rewards.std(unbiased=False)
+            if torch.isfinite(reward_std) and reward_std > 0:
+                advantages = (rewards - rewards.mean()) / (reward_std + 1e-8)
+            else:
+                advantages = torch.zeros_like(rewards)
+        else:
+            advantages = torch.zeros_like(rewards)
+
+        logprobs = torch.stack(rollout_logprobs)
+        advantages = advantages.detach().to(logprobs.device)
+        rl_loss = -(logprobs * advantages).mean()
+        total_loss = llm_loss + self.selector_rl_weight * rl_loss.to(llm_loss.dtype)
+
+        if log_info is not None:
+            log_info.update({
+                'rl_enabled': True,
+                'num_patches_all': int(patch_features.shape[1]),
+                'num_selected_patches': int(best_indices.numel()),
+                'patch_selection_rate': (
+                    float(best_indices.numel()) / max(1, patch_features.shape[1])),
+                'rollout_answer_losses': [
+                    float(item.detach().cpu()) for item in rollout_loss_tensor
+                ],
+                'rollout_rewards': [
+                    float(item.detach().cpu()) for item in rewards
+                ],
+                'rollout_advantages': [
+                    float(item.detach().cpu()) for item in advantages
+                ],
+                'rollout_logprobs': [
+                    float(item.detach().cpu()) for item in logprobs
+                ],
+                'reward_mean': float(rewards.mean().detach().cpu()),
+                'reward_std': float(
+                    rewards.std(unbiased=False).detach().cpu()
+                    if rewards.numel() > 1 else torch.tensor(0.0)),
+                'best_rollout_id': best_rollout_id,
+                'quota': compute_cluster_quota(
+                    cluster_ids_1d, self.selected_patch_num),
+                'selected_cluster_counts': self._selected_cluster_summary(
+                    best_indices, cluster_ids_1d),
+            })
+
+        return {
+            'loss': total_loss,
+            'vqa_nll': llm_loss.detach(),
+            'selector_pg': rl_loss.detach().to(llm_loss.dtype),
+        }
+
     def forward(self, data, data_samples=None, mode='loss'):
-        
         self._update_weight()
-            
+
         if self.is_first_iter:
-            # hardcode for qlora DeepSpeed ZeRO3, put buffers and QuantState to
-            # device
-            # Only required in `LLaVAModel_Selector` .
-            # We do not need this in `SupervisedFinetune` .
             self.to(data['input_ids'].device)
             self.is_first_iter = False
-        
+
         sample_id = data.pop('id', None)
         question_embedding = data.pop('question_embedding', None)
-        weak_labels = data.pop('weak_labels', None)
+        cluster_ids = data.pop('weak_labels', None)
+        coords = data.pop('coords', None)
         organ_name = data.pop('organ_name', None)
         case_name = data.pop('case_name', None)
         question = data.pop('question', None)
-        answer = data.pop('answer', None) # Popped to keep data clean, not used in logic
-        idx_to_class = data.pop('idx_to_class', None)
-        
-        # Initialize the compression loss
-        group_compression_loss = torch.tensor(0.0, device=data['input_ids'].device, dtype=self.llm.dtype)
-        patch_compression_loss = torch.tensor(0.0, device=data['input_ids'].device, dtype=self.llm.dtype)
-        
-        # This will be passed to the compute_loss function.
-        log_info = {}
+        answer = data.pop('answer', None)
+        data.pop('idx_to_class', None)
 
-        # data_dict['pixel_values']=[[pixel_values of img1], [pixel_values of img2], ...]
+        log_info = {
+            'id': self._metadata_value(sample_id),
+            'case_name': self._metadata_value(case_name),
+            'organ_name': self._metadata_value(organ_name),
+            'question': self._metadata_value(question),
+            'answer': self._metadata_value(answer),
+        }
+
         if 'pixel_values' in data:
-            feat_to_proj = data['pixel_values'].to(self.llm.dtype) # torch.Size([1, img_num, 512])
-            if self.enable_long_net: # to be modified
-                long_net_output = self.LongNet_encoder(src_tokens=None, token_embeddings=feat_to_proj.permute(1, 0, 2))["encoder_out"] # shape: (img_num, 1, 1024)
-                # wl - output shape (img_num, 1, 512)
-                feat_to_proj = long_net_output.permute(1, 0, 2) # permuted shape: [1, img_num, 512]
+            raw_pixel_values = data.pop('pixel_values')
+            patch_features = self._project_patch_features(raw_pixel_values)
 
-            patch_features = self.projector(feat_to_proj.to(self.llm.dtype)) # output shape [1, patch_num, 3584]
-            
-            if self.use_selector and question_embedding is not None and weak_labels is not None:
-                B, N, D_feat = patch_features.shape
-                K = self.num_groups
-                
-                projected_q_emb = self.question_prior_proj(question_embedding.to(self.llm.dtype))
-                
-                # STEP 1: Calculate Group Prototypes
-                group_prototypes_sum = torch.zeros(B, K, D_feat, device=patch_features.device, dtype=torch.float32)
-                group_counts = torch.zeros(B, K, device=patch_features.device, dtype=torch.float32)
-                group_indices_map = weak_labels.unsqueeze(-1).expand(-1, -1, D_feat)
-                group_prototypes_sum.scatter_add_(1, group_indices_map, patch_features.to(torch.float32))
-                ones = torch.ones_like(patch_features[:, :, 0])
-                group_counts.scatter_add_(1, weak_labels, ones.to(torch.float32))
-                group_prototypes = group_prototypes_sum / (group_counts.unsqueeze(-1) + 1e-7)
+            can_select = (
+                self.use_selector and self.cluster_selector is not None
+                and question_embedding is not None and cluster_ids is not None)
+            if can_select:
+                projected_q_emb = self.question_prior_proj(
+                    question_embedding.to(patch_features.device,
+                                          dtype=self.llm.dtype))
+                if mode == 'loss' and self.training:
+                    loss_dict = self._compute_cluster_rl_loss(
+                        data, patch_features, projected_q_emb, cluster_ids,
+                        coords, log_info)
+                    if self.training:
+                        self._iter_counter.add_(1)
+                    self._log_cluster_rl(log_info, loss_dict)
+                    return loss_dict
 
-                # STEP 2: Predict Sampling Ratios for All Groups
-                group_mask = (group_counts == 0)
-                question_mask = torch.zeros(B, 1, dtype=torch.bool, device=group_mask.device)
-                attention_mask = torch.cat([question_mask, group_mask], dim=1)
-                
-                group_selection_probs, group_logits = self.group_selector(
-                    group_prototypes.to(self.llm.dtype),
-                    projected_q_emb.to(self.llm.dtype),
-                    attention_mask=attention_mask
-                )
-                
-                # STEP 3: Calculate Beta Loss (Compression Loss)
-                q_emb_norm = F.normalize(projected_q_emb, p=2, dim=-1).unsqueeze(1)
-                proto_norm = F.normalize(group_prototypes.to(self.llm.dtype), p=2, dim=-1)
-
-                # 3.1: Calculate raw cosine similarity in float32 for precision
-                prior_scores = torch.bmm(
-                    q_emb_norm.to(torch.float32),
-                    proto_norm.to(torch.float32).transpose(1, 2)
-                ).squeeze(1)
-                
-                # 3.2: Scale the scores using the FIXED logit_scale buffer
-                scaled_scores = prior_scores * self.logit_scale.exp()
-                
-                # 3.3: Calculate target probabilities and convert back to original dtype
-                scaled_and_shifted_scores = scaled_scores + self.group_prior_bias
-                target_prior = torch.sigmoid(
-                    scaled_and_shifted_scores / self.group_prior_temperature
-                ).detach().to(self.llm.dtype)
-
-                # 3.4: Calculate the BCE loss
-                loss_fn_group = torch.nn.BCEWithLogitsLoss(reduction='none')
-                bce_loss = loss_fn_group(group_logits.to(torch.float32), target_prior.to(torch.float32))
-
-                # 3.5: Apply mask to only consider active groups
-                active_group_mask = (group_counts > 0)
-                masked_loss = bce_loss * active_group_mask
-                num_active_groups = active_group_mask.sum()
-
-                if num_active_groups > 0:
-                    group_compression_loss = (masked_loss.sum() / num_active_groups)
-                    
-                # Step 4: Hierarchical Gating, Patch IB Loss, and STE Selection ---
-                final_selection_probs = torch.zeros(B, N, device=patch_features.device, dtype=patch_features.dtype)
-                hard_selection_mask = torch.zeros(B, N, device=patch_features.device, dtype=patch_features.dtype)
-                active_group_patch_losses = []
-
-                for i in range(K):
-                    group_count_i = group_counts[0, i]
-                    if group_counts[0, i] > 0:
-                        group_prob_i = group_selection_probs[:, i]
-                        group_mask = (weak_labels == i).squeeze(0)
-                        patches_in_group = patch_features.squeeze(0)[group_mask]
-                        
-                        patch_selection_probs_i, patch_logits_i = self.patch_selector(patches_in_group.to(self.llm.dtype), projected_q_emb.to(self.llm.dtype))
- 
-                        K_i_float = group_prob_i.detach() * group_count_i.detach()
-                        K_i = torch.round(K_i_float).int().item()
-                        K_i = min(max(0, K_i), int(group_count_i.item()))
-                        
-                        if K_i > 0:
-                            _, selected_indices_in_group = torch.topk(patch_selection_probs_i, k=K_i)
-                            hard_mask_in_group = torch.zeros_like(
-                                patch_selection_probs_i, dtype=patch_features.dtype
-                            ).scatter_(0, selected_indices_in_group, 1.0)
-                        else:
-                            hard_mask_in_group = torch.zeros_like(
-                                patch_selection_probs_i, dtype=patch_features.dtype)
-
-                        final_probs_i = group_prob_i * patch_selection_probs_i
-                        final_selection_probs.squeeze(0)[group_mask] = final_probs_i
-                        hard_selection_mask.squeeze(0)[group_mask] = hard_mask_in_group                        
-
-                        # 4.3: Calculate Patch-Level IB Loss for this group
-                        if self.training and self.gamma > 0:
-                            # Posterior logits are from the selector
-                            p_posterior_logits = patch_logits_i
-                            
-                            q_emb_norm_patch = F.normalize(projected_q_emb.squeeze(0), p=2, dim=-1)
-                            patches_norm = F.normalize(patches_in_group, p=2, dim=-1)
-                            prior_scores_i = torch.matmul(patches_norm.to(torch.float32), q_emb_norm_patch.to(torch.float32))
-                            scaled_prior_scores_i = prior_scores_i * self.logit_scale.exp()
-                            scaled_and_shifted_scores_i = scaled_prior_scores_i + self.patch_prior_bias
-                            
-                            p_prior_probs = torch.sigmoid(
-                                scaled_and_shifted_scores_i / self.patch_prior_temperature
-                            ).detach().to(self.llm.dtype)
-
-                            # Calculate Binary Cross-Entropy Loss using the stable logit-based function
-                            loss_fn_patch = torch.nn.BCEWithLogitsLoss(reduction='mean') 
-                            bce_loss_patch = loss_fn_patch(
-                                p_posterior_logits.to(torch.float32), 
-                                p_prior_probs.to(torch.float32)
-                            )
-                            active_group_patch_losses.append(bce_loss_patch)
-                
-                # STEP 5: Aggregate Selected Patches
-                if active_group_patch_losses:
-                    patch_compression_loss = torch.mean(torch.stack(active_group_patch_losses))
-
-                # 5.1: Perform hard selection using STE
-                selection_ste = hard_selection_mask.detach() + final_selection_probs - final_selection_probs.detach()
-
-                # 5.2: Extract selected patches
-                selected_indices = torch.nonzero(hard_selection_mask.squeeze(0), as_tuple=True)[0]
-                
-                if len(selected_indices) > 0:
-                    selected_features_pre_ste = patch_features.squeeze(0)[selected_indices]
-                    ste_weights_for_selected = selection_ste.squeeze(0)[selected_indices]
-                    selected_pixel_values = selected_features_pre_ste * ste_weights_for_selected.unsqueeze(-1)
-                    selected_pixel_values = selected_pixel_values.unsqueeze(0)
-                else:
-                    # To prevent errors, pass at least one token. A zero vector is a safe choice.
-                    selected_pixel_values = torch.zeros(B, 1, D_feat, device=patch_features.device, dtype=patch_features.dtype)
-                    
-                # STEP 6: Prepare data for logging
-                if B == 1:
-                    log_info['id'] = sample_id[0] if isinstance(sample_id, (list, tuple)) else sample_id
-                    log_info['case_name'] = case_name[0] if isinstance(case_name, (list, tuple)) else case_name
-                    log_info['organ_name'] = organ_name[0] if isinstance(organ_name, (list, tuple)) else organ_name
-                    log_info['question'] = question[0] if isinstance(question, (list, tuple)) else question
-                    log_info['answer'] = answer[0] if isinstance(answer, (list, tuple)) else answer
-                    
-                    num_selected_patches = selected_pixel_values.shape[1]
-                    log_info['num_patches_all'] = N
-                    log_info['num_selected_patches'] = num_selected_patches
-                    log_info['patch_selection_rate'] = num_selected_patches / N if N > 0 else 0.0
-                    
-                    current_map = idx_to_class[0] if isinstance(idx_to_class, (list, tuple)) else idx_to_class
-                    def get_class_name(idx):
-                        return current_map.get(idx, f"UnknownIdx_{idx}") if current_map else str(idx)
-
-                    # NEW: Create a detailed, per-group log that shows the hierarchical selection results.
-                    selection_details_log = {}
-                    # Get the labels of only the patches that were actually selected
-                    selected_labels = weak_labels.squeeze(0)[selected_indices]
-
-                    for i in range(K):
-                        if group_counts[0, i] > 0:
-                            class_name = get_class_name(i)
-                            total_in_group = int(group_counts[0, i].item())
-                            # Count how many of the selected patches belong to this group
-                            selected_in_group = int((selected_labels == i).sum().item())
-                            
-                            group_prob = group_selection_probs[0, i].item()
-                            prior_prob = target_prior[0, i].item() # From group prior calculation
-                            
-                            # Create a rich log string for each group
-                            selection_details_log[class_name] = (
-                                f"GroupProb: {group_prob:.3f} (Prior: {prior_prob:.3f}) | "
-                                f"Selected: {selected_in_group} / {total_in_group}"
-                            )
-                    
-                    log_info['selection_details'] = selection_details_log
-                
-                # The data preparation part remains the same
-                data['pixel_values'] = selected_pixel_values
-            
-            else: # Fallback if no selector is used or required data is missing
+                selected_indices, selector_info = self.select_patches_for_inference(
+                    patch_features, projected_q_emb, cluster_ids, coords)
+                log_info.update(selector_info)
+                data['pixel_values'] = patch_features.index_select(
+                    1, selected_indices)
+            else:
                 data['pixel_values'] = patch_features
-            
-            # Prepare final inputs for the language model
+
             data = prepare_inputs_labels_for_multimodal(llm=self.llm, **data)
-        
+
         if self.training:
             self._iter_counter.add_(1)
 
         if mode == 'loss':
-            # Pass the prepared log_info dictionary to the compute_loss function.
-            return self.compute_loss(data, data_samples, group_compression_loss=group_compression_loss, patch_compression_loss=patch_compression_loss, log_info=log_info)
+            return self.compute_loss(data, data_samples, log_info=log_info)
         elif mode == 'predict':
             return self.predict(data, data_samples)
         elif mode == 'tensor':
@@ -927,79 +823,104 @@ class LLaVAModel_Selector(BaseModel):
         logits_dict = [{'logits': logits} for logits in outputs.logits]
         return logits_dict
 
-    def compute_loss(self, data, data_samples=None, group_compression_loss=0.0, patch_compression_loss=0.0, log_info=None):
-        """
-        Computes the final loss, including VQA and hierarchical IB losses.
-        """
+    def compute_loss(self, data, data_samples=None, log_info=None):
+        """Computes the answer loss for non-RL/fallback paths."""
         outputs = self.llm(**data)
         vqa_loss = outputs.loss
-
-        # Apply independent weights to each compression loss
-        weighted_group_loss = self.beta * group_compression_loss
-        weighted_patch_loss = self.gamma * patch_compression_loss
-        total_loss = vqa_loss + weighted_group_loss + weighted_patch_loss
         
         loss_dict = {
-            'loss': total_loss,
-            'loss_vqa': vqa_loss,
-            'loss_group_ib': group_compression_loss,
-            'loss_patch_ib': patch_compression_loss,
+            'loss': vqa_loss,
+            'vqa_nll': vqa_loss.detach(),
         }
+        self._log_cluster_rl(log_info, loss_dict)
+        return loss_dict
 
-        # The log will now only be printed during training to avoid clutter during validation/testing.
-        if log_info and self.training:
-            # Console Logging
-            print("\n" + "="*80)
-            print(f"🔬 HIERARCHICAL SELECTION LOG (beta={self.beta:.4f}, gamma={self.gamma:.4f}")
+    def _log_cluster_rl(self, log_info=None, loss_dict=None):
+        if not log_info or not self.training:
+            return
+        if not (self.selection_log_stdout or self.selection_log_file):
+            return
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            if torch.distributed.get_rank() != 0:
+                return
+        loss_dict = loss_dict or {}
+        selection_counts = log_info.get('selected_cluster_counts', {})
+        if self.selection_log_stdout:
+            print("\n" + "=" * 80)
+            print("CLUSTER-RL TOKEN SELECTION LOG")
             print(f"  - ID: {log_info.get('id', 'N/A')}")
             print(f"  - Case Name: {log_info.get('case_name', 'N/A')}")
             print(f"  - Question: {log_info.get('question', 'N/A')}")
             print(f"  - GT Answer: {log_info.get('answer', 'N/A')}")
             print("-" * 40)
-            print("  - Selection Details per Group:")
-            selection_details = log_info.get('selection_details', {})
-            if selection_details:
-                for class_name, details in selection_details.items():
-                    print(f"    - {class_name:<20}: {details}")
-            else:
-                print("    - N/A")
+            print(f"  - Patch Counts (Selected/Total): "
+                  f"{int(log_info.get('num_selected_patches', 0))} / "
+                  f"{log_info.get('num_patches_all', 0)}")
+            print(f"  - Final Patch Selection Rate: "
+                  f"{log_info.get('patch_selection_rate', 0):.2%}")
+            print(f"  - RL Enabled: {log_info.get('rl_enabled', False)}")
+            print(f"  - Best Rollout: {log_info.get('best_rollout_id', 'N/A')}")
+            print(f"  - Reward Mean/Std: "
+                  f"{log_info.get('reward_mean', 0):.6f} / "
+                  f"{log_info.get('reward_std', 0):.6f}")
+            if selection_counts:
+                print("  - Selected Cluster Counts:")
+                for class_name, count in selection_counts.items():
+                    print(f"    - {class_name:<24}: {count}")
             print("-" * 40)
-            print(f"  - Patch Counts (Selected/Total): {int(log_info.get('num_selected_patches', 0))} / {log_info.get('num_patches_all', 0)}")
-            print(f"  - Final Patch Selection Rate: {log_info.get('patch_selection_rate', 0):.2%}")
-            print("-" * 40)
-            print(f"  - VQA Loss: {vqa_loss.item():.6f}")
-            print(f"  - Group IB Loss (raw): {group_compression_loss.item():.6f} (weighted: {weighted_group_loss.item():.6f})")
-            print(f"  - Patch IB Loss (raw): {patch_compression_loss.item():.6f} (weighted: {weighted_patch_loss.item():.6f})")
-            print(f"  - Total Loss: {total_loss.item():.6f}")
-            print("="*80 + "\n")
+            for name, value in loss_dict.items():
+                if torch.is_tensor(value):
+                    print(f"  - {name}: {value.detach().float().item():.6f}")
+            print("=" * 80 + "\n")
 
-            # File Logging
+        if not self.selection_log_file:
+            return
+        try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            selection_details_str = "\n".join([f"    - {name}: {details}" for name, details in log_info.get('selection_details', {}).items()])
+            selection_details_str = "\n".join(
+                [f"    - {name}: {count}" for name, count in selection_counts.items()])
+            rollout_losses = log_info.get('rollout_answer_losses', [])
+            rollout_rewards = log_info.get('rollout_rewards', [])
+            rollout_advantages = log_info.get('rollout_advantages', [])
+            rollout_logprobs = log_info.get('rollout_logprobs', [])
+            losses_str = ", ".join(f"{item:.6f}" for item in rollout_losses)
+            rewards_str = ", ".join(f"{item:.6f}" for item in rollout_rewards)
+            advantages_str = ", ".join(
+                f"{item:.6f}" for item in rollout_advantages)
+            logprobs_str = ", ".join(
+                f"{item:.6f}" for item in rollout_logprobs)
             log_content = (
                 f"-------------------------- [{timestamp}] --------------------------\n"
                 f"[Info]\n"
                 f"    - ID:         {log_info.get('id', 'N/A')}\n"
                 f"    - Case Name:  {log_info.get('case_name', 'N/A')}\n"
                 f"    - Question:   {log_info.get('question', 'N/A')}\n"
-                f"    - GT Answer:  {log_info.get('answer', 'N/A')}\n"
-                f"    - Hyperparams: beta={self.beta:.4f}, gamma={self.gamma:.4f}\n\n"
-                f"[Selection Details]\n{selection_details_str}\n\n"
+                f"    - GT Answer:  {log_info.get('answer', 'N/A')}\n\n"
+                f"[Cluster Quota]\n    - {log_info.get('quota', {})}\n\n"
+                f"[Selected Cluster Counts]\n{selection_details_str}\n\n"
                 f"[Patch Selection Results]\n"
                 f"    - Total:    {log_info.get('num_patches_all', 0)}\n"
                 f"    - Selected: {int(log_info.get('num_selected_patches', 0))}\n"
                 f"    - Rate:     {log_info.get('patch_selection_rate', 0):.2%}\n\n"
+                f"[Rollouts]\n"
+                f"    - RL Enabled:     {log_info.get('rl_enabled', False)}\n"
+                f"    - Answer Losses: {losses_str}\n"
+                f"    - Rewards:       {rewards_str}\n"
+                f"    - Advantages:    {advantages_str}\n"
+                f"    - LogProbs:      {logprobs_str}\n"
+                f"    - Reward Mean:   {log_info.get('reward_mean', 0):.6f}\n"
+                f"    - Reward Std:    {log_info.get('reward_std', 0):.6f}\n"
+                f"    - Best Rollout:  {log_info.get('best_rollout_id', 'N/A')}\n\n"
                 f"[Loss]\n"
-                f"    - VQA Loss:          {vqa_loss.item():.6f}\n"
-                f"    - Group IB Loss:     {group_compression_loss.item():.6f}\n"
-                f"    - Patch IB Loss:     {patch_compression_loss.item():.6f}\n"
-                f"    - Weighted Group IB: {weighted_group_loss.item():.6f}\n"
-                f"    - Weighted Patch IB: {weighted_patch_loss.item():.6f}\n"
-                f"    - Total Loss:        {total_loss.item():.6f}\n\n\n"
+                + "\n".join(
+                    f"    - {name}: {value.detach().float().item():.6f}"
+                    for name, value in loss_dict.items()
+                    if torch.is_tensor(value))
+                + "\n\n\n"
             )
             self._log(log_content)
-
-        return loss_dict
+        except Exception as exc:
+            warnings.warn(f'Failed to write selection log: {exc}')
 
     def __getattr__(self, name: str):
         try:

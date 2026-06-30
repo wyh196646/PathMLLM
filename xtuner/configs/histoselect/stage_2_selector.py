@@ -1,5 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import os
 import torch
 from mmengine.dataset import DefaultSampler
 from mmengine.hooks import (CheckpointHook, DistSamplerSeedHook, IterTimerHook,
@@ -11,34 +10,46 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from xtuner.dataset import LLaVADataset
 from xtuner.dataset.collate_fns import default_collate_fn
 from xtuner.dataset.map_fns import llava_map_fn, template_map_fn_factory
-from xtuner.engine.hooks import DatasetInfoHook
+from xtuner.engine.hooks import DatasetInfoHook, TqdmProgressHook
 from xtuner.engine.runner import TrainLoop
 from xtuner.model import LLaVAModel_Selector
 from xtuner.utils import PROMPT_TEMPLATE
 
 from peft import LoraConfig
 
-# Local data paths (relative to repo root).
-# Symlink or copy your data into ./data/ — see README for the expected layout.
-HISTOSELECT_DATA_ROOT = os.environ.get('HISTOSELECT_DATA_ROOT', './data/instruct')
-HISTOSELECT_FEATURE_ROOT = os.environ.get(
-    'HISTOSELECT_FEATURE_ROOT', './data/features/conch_v1')
-HISTOSELECT_WEAK_LABEL_ROOT = os.environ.get(
-    'HISTOSELECT_WEAK_LABEL_ROOT', './data/weak_labels')
-HISTOSELECT_STAGE2_INIT = os.environ.get(
-    'HISTOSELECT_STAGE2_INIT', './data/models/stage2.pth')
-HISTOSELECT_FEATURE_IDENTIFIER = os.environ.get(
-    'HISTOSELECT_FEATURE_IDENTIFIER', '_448x448_b20_t15')
+HISTOSELECT_DATA_ROOT = '/data/yuhaowang/WSILLM/HistoSelect/instruct'
+HISTOSELECT_FEATURE_ROOT = '/data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/feature'
+HISTOSELECT_WEAK_LABEL_ROOT = '/data/yuhaowang/WSILLM/Processed-WSI/Slidebench-TCGA-CLAM/HistoSelect/weak_labels'
+HISTOSELECT_STAGE2_INIT = '/data/yuhaowang/huggingface/stage2_pth'
+HISTOSELECT_FEATURE_IDENTIFIER = ''
+HISTOSELECT_LLM_PATH = '/data/yuhaowang/huggingface/Qwen2.5-7B-Instruct'
 
-# Dataset selection — change this line to switch between datasets.
-DATASET = 'wsi-llava'  # 'wsi-llava' or 'slidechat'
+cluster_text_fields = [
+    "malignant tissue", "benign tissue", "stroma", "lymphocytes",
+    "necrosis", "adipose tissue", "tissue artifact", "blood vessel",
+    "extracellular mucin", "nerve", "hemorrhage", "smooth muscle",
+    "plasma cells"
+]
+
+selected_patch_num = 512
+rollout_num = 4
+rollout_batch_size = 4
+selector_rl_weight = 1.0
+selector_attn_dim = 512
+enable_long_net = False
+enable_tqdm = True
+tqdm_interval = 1
+log_interval = 10
+
+# Dataset selection: export HISTOSELECT_DATASET=wsi-llava or slidechat.
+DATASET = 'wsi-llava'
 
 if DATASET == 'wsi-llava':
     data_path = f'{HISTOSELECT_DATA_ROOT}/stage_2_vqa_selector_wsi-llava/train_merge_cleaned.json'
-    question_embedding_path = './data/embeddings/train_question_embeddings.pt'
+    question_embedding_path = '/data/yuhaowang/WSILLM/HistoSelect/embeddings/train_question_embeddings.pt'
 elif DATASET == 'slidechat':
     data_path = f'{HISTOSELECT_DATA_ROOT}/stage_2_vqa_selector_slidechat/SlideInstruct_train_stage2_vqa.json'
-    question_embedding_path = './data/embeddings/SlideChat_train_question_embeddings.pt'
+    question_embedding_path = '/data/yuhaowang/WSILLM/HistoSelect/embeddings/SlideChat_train_question_embeddings.pt'
 else:
     raise ValueError(f"Unknown DATASET: {DATASET!r}")
 
@@ -46,7 +57,7 @@ else:
 #                          PART 1  Settings                           #
 #######################################################################
 # Model
-llm_name_or_path = 'Qwen/Qwen2.5-7B-Instruct'
+llm_name_or_path = HISTOSELECT_LLM_PATH
 
 image_path_list = None
 pretrained_pth = HISTOSELECT_STAGE2_INIT
@@ -55,13 +66,15 @@ prompt_template = PROMPT_TEMPLATE.qwen_chat
 
 
 max_length = 19600
-per_image_length = 196  #None
+per_image_length = selected_patch_num
 sample_type='wsi' # 'wsi'or'image'
 
 # Scheduler & Optimizer
 batch_size = 1  # per_device
 accumulative_counts = 2  # 4 GPU × accum=2 = eff batch 8
-dataloader_num_workers = 1
+dataloader_num_workers = 4
+dataloader_prefetch_factor = 4
+dataloader_persistent_workers = True
 max_epochs = 3
 optim_type = AdamW
 lr = 1e-4
@@ -81,6 +94,7 @@ tokenizer = dict(
     type=AutoTokenizer.from_pretrained,
     pretrained_model_name_or_path=llm_name_or_path,
     trust_remote_code=True,
+    local_files_only=True,
     padding_side='right')
 
 
@@ -89,17 +103,21 @@ model = dict(
     freeze_llm=True,
     pretrained_pth=pretrained_pth,
     train_stage='2',
-    beta_initial=0.0,
-    beta_final=0.2,
-    gamma_initial=0.0,
-    gamma_final=0.1,
-    group_prior_bias=-1.25,
-    group_prior_temperature=1.0,
-    max_iters=5000,  # IB loss beta/gamma annealing length
+    enable_long_net=enable_long_net,
+    selector_type='question_guided_cross_attention',
+    cluster_text_fields=cluster_text_fields,
+    selected_patch_num=selected_patch_num,
+    rollout_num=rollout_num,
+    rollout_batch_size=rollout_batch_size,
+    selector_attn_dim=selector_attn_dim,
+    selector_rl_weight=selector_rl_weight,
+    max_iters=5000,
     llm=dict(
         type=AutoModelForCausalLM.from_pretrained,
         pretrained_model_name_or_path=llm_name_or_path,
         trust_remote_code=True,
+        local_files_only=True,
+        init_from_config=True,
         torch_dtype=torch.float16,
     ),
     llm_lora=dict(
@@ -131,7 +149,8 @@ llava_dataset = dict(
     image_feature_suffix='.h5',
     weak_label_prefix=HISTOSELECT_WEAK_LABEL_ROOT,
     weak_label_suffix='.h5',
-    question_embedding_path = question_embedding_path
+    question_embedding_path=question_embedding_path,
+    cluster_text_fields=cluster_text_fields,
     ) 
 
 
@@ -140,6 +159,8 @@ train_dataloader = dict(
     batch_size=batch_size,
     num_workers=dataloader_num_workers,
     pin_memory=True,
+    persistent_workers=dataloader_persistent_workers,
+    prefetch_factor=dataloader_prefetch_factor,
     dataset=llava_dataset,
     sampler=dict(type=DefaultSampler, shuffle=True),
     collate_fn=dict(type=default_collate_fn))
@@ -176,14 +197,19 @@ train_cfg = dict(type=TrainLoop, max_epochs=max_epochs)
 #######################################################################
 custom_hooks = [
     dict(type=DatasetInfoHook, tokenizer=tokenizer),
+    dict(
+        type=TqdmProgressHook,
+        enabled=enable_tqdm,
+        interval=tqdm_interval,
+        desc='HistoSelect train'),
 ]
 
 # configure default hooks
 default_hooks = dict(
     # record the time of every iteration.
     timer=dict(type=IterTimerHook),
-    # print log every 10 iterations.
-    logger=dict(type=LoggerHook, log_metric_by_epoch=False, interval=10),
+    # print log every `log_interval` iterations.
+    logger=dict(type=LoggerHook, log_metric_by_epoch=False, interval=log_interval),
     # enable the parameter scheduler.
     param_scheduler=dict(type=ParamSchedulerHook),
     # save checkpoint per `save_steps`.

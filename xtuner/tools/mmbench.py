@@ -387,9 +387,12 @@ def main():
         # update configs according to CLI args if args.work_dir is not None
         save_dir = args.work_dir
     else:
-        # use config filename as default work_dir
-        save_dir = osp.join('./work_dirs',
-                            osp.splitext(osp.basename(args.data_path))[0])
+        data_root = os.getenv('WSILLM_DATA_ROOT', '/data/yuhaowang/WSILLM')
+        output_root = os.getenv('HISTOSELECT_OUTPUT_ROOT',
+                                osp.join(data_root, 'HistoSelect'))
+        save_dir = osp.join(
+            output_root, 'outputs', 'mmbench',
+            osp.splitext(osp.basename(args.data_path))[0])
     timestamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(time.time()))
     save_dir = osp.join(save_dir, timestamp)
 

@@ -19,6 +19,25 @@ import pandas as pd
 import numpy as np
 import h5py
 
+
+DEFAULT_CLUSTER_TEXT_FIELDS = [
+    "malignant tissue", "benign tissue", "stroma", "lymphocytes",
+    "necrosis", "adipose tissue", "tissue artifact", "blood vessel",
+    "extracellular mucin", "nerve", "hemorrhage", "smooth muscle",
+    "plasma cells"
+]
+
+
+def _load_cluster_text_fields(cluster_text_fields=None,
+                              cluster_text_fields_path=None):
+    if cluster_text_fields:
+        return [str(item) for item in cluster_text_fields]
+    if cluster_text_fields_path:
+        with open(cluster_text_fields_path, encoding='utf-8') as f:
+            return [str(item) for item in json.load(f)]
+    return list(DEFAULT_CLUSTER_TEXT_FIELDS)
+
+
 def load_jsonl(json_file):
     with open(json_file) as f:
         lines = f.readlines()
@@ -48,7 +67,9 @@ class LLaVADataset(Dataset):
                  image_feature_suffix='.h5',
                  weak_label_prefix='',
                  weak_label_suffix='.h5',
-                 question_embedding_path=''):
+                 question_embedding_path='',
+                 cluster_text_fields=None,
+                 cluster_text_fields_path=None):
         super().__init__()
 
         self.sample_num = sample_num
@@ -122,11 +143,8 @@ class LLaVADataset(Dataset):
                 logger='current',
                 level=logging.WARNING)
         
-        self.classes = [
-            "malignant tissue", "benign tissue", "stroma", "lymphocytes",
-            "necrosis", "adipose tissue", "tissue artifact", "blood vessel",
-            "extracellular mucin", "nerve", "hemorrhage", "smooth muscle", "plasma cells"
-        ]
+        self.classes = _load_cluster_text_fields(
+            cluster_text_fields, cluster_text_fields_path)
         self.class_to_idx = {cls_name: i for i, cls_name in enumerate(self.classes)}
         self.idx_to_class = {i: cls_name for i, cls_name in enumerate(self.classes)}
         
@@ -204,6 +222,7 @@ class LLaVADataset(Dataset):
                 image_list = [image_list]
             
             images = []
+            coords_list = []
             if self.image_feature_suffix == '.h5':
                 weak_labels = []
 
@@ -241,13 +260,27 @@ class LLaVADataset(Dataset):
                 elif train_image_file.endswith('.pt'):
                     image = torch.load(train_image_file, map_location='cpu')
                     total_rows = image.shape[0]
+                    coords = np.stack(
+                        [np.arange(total_rows, dtype=np.int64),
+                         np.zeros(total_rows, dtype=np.int64)],
+                        axis=1)
                     if total_rows > self.sample_num:
                         indices = np.linspace(0, total_rows - 1, self.sample_num, dtype=int)
                         image = image[indices]
+                        coords = coords[indices]
 
                 elif train_image_file.endswith('.h5'):
+                    feature_has_coords = False
                     with h5py.File(train_image_file, 'r') as h5_file:
                         image = h5_file['features'][:]
+                        if 'coords' in h5_file:
+                            feature_has_coords = True
+                            coords = h5_file['coords'][:].astype(np.int64)
+                        else:
+                            coords = np.stack(
+                                [np.arange(image.shape[0], dtype=np.int64),
+                                 np.zeros(image.shape[0], dtype=np.int64)],
+                                axis=1)
 
                     # --- Part 4: Get weak labels if weak_label_prefix is provided ---
                     if self.weak_label_prefix: # Check if prefix is not an empty string
@@ -257,11 +290,18 @@ class LLaVADataset(Dataset):
                         
                         with h5py.File(weak_label_file, 'r') as h5_label_file:
                             byte_labels = h5_label_file['labels'][:]
+                            if 'coords' in h5_label_file and not feature_has_coords:
+                                coords = h5_label_file['coords'][:].astype(np.int64)
                         
                         assert image.shape[0] == byte_labels.shape[0], \
                             f"Mismatch in counts for {case_name}: Features {image.shape[0]}, Labels {byte_labels.shape[0]}"
 
                         string_labels = [label.decode('utf-8') for label in byte_labels]
+                        missing_labels = sorted(set(string_labels) - set(self.class_to_idx))
+                        if missing_labels:
+                            raise KeyError(
+                                f"{case_name} contains labels not present in "
+                                f"cluster_text_fields: {missing_labels}")
                         weak_label_indices = [self.class_to_idx[label] for label in string_labels]
 
                         # Sample both features and labels together
@@ -269,6 +309,7 @@ class LLaVADataset(Dataset):
                         if total_rows > self.sample_num:
                             indices = np.linspace(0, total_rows - 1, self.sample_num, dtype=int)
                             image = image[indices]
+                            coords = coords[indices]
                             weak_label_indices = [weak_label_indices[i] for i in indices]
                         
                         weak_label = torch.tensor(weak_label_indices, dtype=torch.long)
@@ -280,13 +321,16 @@ class LLaVADataset(Dataset):
                         if total_rows > self.sample_num:
                             indices = np.linspace(0, total_rows - 1, self.sample_num, dtype=int)
                             image = image[indices]
+                            coords = coords[indices]
                     
                     image = torch.from_numpy(image)
                 
                 images.append(image)
+                coords_list.append(torch.from_numpy(coords.astype(np.int64)))
 
             # Assign the final lists to the data dictionary
             data_dict['pixel_values'] = images
+            data_dict['coords'] = coords_list
             if self.image_feature_suffix == '.h5':
                 data_dict['weak_labels'] = weak_labels
         

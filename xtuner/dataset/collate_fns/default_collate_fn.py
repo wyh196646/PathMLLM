@@ -19,6 +19,7 @@ def default_collate_fn(instances: Sequence[Dict],
     input_ids, labels = [], []
     has_image = any(inst.get('pixel_values') is not None for inst in instances)
     has_weak_labels = any(inst.get('weak_labels') is not None for inst in instances)
+    has_coords = any(inst.get('coords') is not None for inst in instances)
     has_question_embedding = any(inst.get('question_embedding') is not None for inst in instances)
     
     has_id = any(inst.get('id') is not None for inst in instances)
@@ -37,6 +38,7 @@ def default_collate_fn(instances: Sequence[Dict],
 
     if has_image: pixel_values = []
     if has_weak_labels: weak_labels = []
+    if has_coords: coords = []
     if has_question_embedding: question_embeddings = []
     if has_organ_name: organ_names = []
     if has_case_name: case_names = []
@@ -75,9 +77,19 @@ def default_collate_fn(instances: Sequence[Dict],
                 weak_labels.extend(item_labels)
             else:
                 weak_labels.append(item_labels)
+
+        if has_coords and 'coords' in example and example['coords']:
+            item_coords = example['coords']
+            if isinstance(item_coords, list):
+                coords.extend(item_coords)
+            else:
+                coords.append(item_coords)
                 
         if has_question_embedding:
             question_embeddings.append(example['question_embedding'])                      
+
+    has_weak_label_values = has_weak_labels and len(weak_labels) > 0
+    has_coord_values = has_coords and len(coords) > 0
 
     ori_length = [len(ids) for ids in input_ids]
     if len(instances) > 1:
@@ -85,14 +97,18 @@ def default_collate_fn(instances: Sequence[Dict],
             input_ids, batch_first=True, padding_value=pad_index)
         labels = pad_sequence(
             labels, batch_first=True, padding_value=IGNORE_INDEX)
-        if has_weak_labels and weak_labels:
+        if has_weak_label_values:
             weak_labels = pad_sequence(
                 weak_labels, batch_first=True, padding_value=IGNORE_INDEX)
+        if has_coord_values:
+            coords = pad_sequence(coords, batch_first=True, padding_value=-1)
     else:
         input_ids = torch.stack(input_ids)
         labels = torch.stack(labels)
-        if has_weak_labels and weak_labels:
+        if has_weak_label_values:
             weak_labels = torch.stack(weak_labels)
+        if has_coord_values:
+            coords = torch.stack(coords)
 
     if use_varlen_attn:
         assert input_ids.size(1) % seq_parallel_world_size == 0
@@ -112,8 +128,10 @@ def default_collate_fn(instances: Sequence[Dict],
         position_ids = pad_for_sequence_parallel(position_ids, 0)
         if attention_mask is not None:
             attention_mask = pad_for_sequence_parallel(attention_mask, 0)
-        if has_weak_labels and weak_labels:
+        if has_weak_label_values:
             weak_labels = pad_for_sequence_parallel(weak_labels, IGNORE_INDEX)
+        if has_coord_values:
+            coords = pad_for_sequence_parallel(coords, -1)
             
     if use_varlen_attn:
         max_seqlen = (
@@ -148,8 +166,11 @@ def default_collate_fn(instances: Sequence[Dict],
         data_dict['question'] = questions
     if has_answer:
         data_dict['answer'] = answers
-    if has_weak_labels:
+    if has_weak_label_values:
         data_dict['weak_labels'] = weak_labels
+
+    if has_coord_values:
+        data_dict['coords'] = coords
         
     if has_question_embedding:
         data_dict['question_embedding'] = torch.stack(question_embeddings)

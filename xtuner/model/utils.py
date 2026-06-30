@@ -69,15 +69,29 @@ class LoadWoInit:
         self.normal_ = torch.nn.init.normal_
         self.kaiming_uniform_ = torch.nn.init.kaiming_uniform_
         self.kaiming_normal_ = torch.nn.init.kaiming_normal_
+        self.trunc_normal_ = getattr(torch.nn.init, 'trunc_normal_', None)
+        self.tensor_normal_ = torch.Tensor.normal_
+        self.tensor_uniform_ = torch.Tensor.uniform_
+        self.tensor_zero_ = torch.Tensor.zero_
+        self.tensor_fill_ = torch.Tensor.fill_
 
     def __enter__(self, *args, **kwargs):
-        torch.nn.init.constant_ = lambda *args, **kwargs: None
-        torch.nn.init.zeros_ = lambda *args, **kwargs: None
-        torch.nn.init.ones_ = lambda *args, **kwargs: None
-        torch.nn.init.uniform_ = lambda *args, **kwargs: None
-        torch.nn.init.normal_ = lambda *args, **kwargs: None
-        torch.nn.init.kaiming_uniform_ = lambda *args, **kwargs: None
-        torch.nn.init.kaiming_normal_ = lambda *args, **kwargs: None
+        def _return_tensor(tensor, *args, **kwargs):
+            return tensor
+
+        torch.nn.init.constant_ = _return_tensor
+        torch.nn.init.zeros_ = _return_tensor
+        torch.nn.init.ones_ = _return_tensor
+        torch.nn.init.uniform_ = _return_tensor
+        torch.nn.init.normal_ = _return_tensor
+        torch.nn.init.kaiming_uniform_ = _return_tensor
+        torch.nn.init.kaiming_normal_ = _return_tensor
+        if self.trunc_normal_ is not None:
+            torch.nn.init.trunc_normal_ = _return_tensor
+        torch.Tensor.normal_ = _return_tensor
+        torch.Tensor.uniform_ = _return_tensor
+        torch.Tensor.zero_ = _return_tensor
+        torch.Tensor.fill_ = _return_tensor
 
     def __exit__(self, *args, **kwargs):
         torch.nn.init.constant_ = self.constant_
@@ -87,6 +101,12 @@ class LoadWoInit:
         torch.nn.init.normal_ = self.normal_
         torch.nn.init.kaiming_uniform_ = self.kaiming_uniform_
         torch.nn.init.kaiming_normal_ = self.kaiming_normal_
+        if self.trunc_normal_ is not None:
+            torch.nn.init.trunc_normal_ = self.trunc_normal_
+        torch.Tensor.normal_ = self.tensor_normal_
+        torch.Tensor.uniform_ = self.tensor_uniform_
+        torch.Tensor.zero_ = self.tensor_zero_
+        torch.Tensor.fill_ = self.tensor_fill_
 
 
 def get_peft_model_state_dict(model, state_dict=None, adapter_name='default'):

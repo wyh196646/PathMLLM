@@ -1,4 +1,6 @@
 checkpoints/
+work_dirs/
+outputs/
 dataset_csvs/
 # src/*.sh
 *.ckpt
@@ -89,6 +91,7 @@ coverage.xml
 *.mo
 *.pot
 *.json
+!xtuner/configs/histoselect/cluster_text_fields.json
 # Django stuff:
 *.log
 local_settings.py

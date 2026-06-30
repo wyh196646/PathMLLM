@@ -5,8 +5,6 @@ import os
 
 import torch
 from tqdm import tqdm
-#set cuda visible devices
-os.environ["CUDA_VISIBLE_DEVICES"] = "2"
 
 def _clean_text(value):
     if value is None:

@@ -1,5 +1,6 @@
 import argparse
 import glob
+import json
 import os
 
 import h5py
@@ -110,6 +111,11 @@ def parse_args():
     parser.add_argument('--csv_slide_column', default=None,
                         help='CSV slide-id column. Auto-detects slide_id/Slide/slide/case_name if omitted.')
     parser.add_argument('--slide_ext', default='.svs')
+    parser.add_argument(
+        '--cluster_text_fields_path',
+        default=None,
+        help='Optional JSON list of CONCH text-aligned cluster fields. '
+        'Defaults to the HistoSelect tissue fields.')
     parser.add_argument(
         '--ckpt',
         default='/data/yuhaowang/WSIMLLM/HistoSelect/models/conch_v1.pt')
@@ -477,6 +483,10 @@ def worker_main(rank, gpu_id, worker_slide_ids, args, clam_patch_dir, output_bas
 
 def main():
     args = parse_args()
+    global CLASSES
+    if args.cluster_text_fields_path:
+        with open(args.cluster_text_fields_path, encoding='utf-8') as f:
+            CLASSES = [str(item) for item in json.load(f)]
     device = torch.device(
         args.device if args.device else ('cuda:0' if torch.cuda.is_available() else 'cpu'))
     clam_patch_dir = resolve_clam_patch_dir(args.clam_h5_dir)
